@@ -47,6 +47,7 @@ struct BookCard: View {
     let onReclassify: () -> Void
     let onResegment: () -> Void
     let onExport: () -> Void
+    let onMoveToTrash: () -> Void
     let onDelete: () -> Void
     var onRestore: (() -> Void)? = nil
     var onRate: ((Int) -> Void)? = nil
@@ -205,6 +206,7 @@ struct BookCard: View {
             onReclassify: onReclassify,
             onResegment: onResegment,
             onExport: onExport,
+            onMoveToTrash: onMoveToTrash,
             onDelete: onDelete,
             onRestore: onRestore,
             onStartSummarize: onStartSummarize,

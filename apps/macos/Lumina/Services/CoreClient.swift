@@ -1517,9 +1517,9 @@ final class CoreClient: ObservableObject {
         return try await Self.decode(BookSummary.self, from: data)
     }
 
-    func deleteBook(id: String) async throws {
+    func deleteBook(id: String, onlyTrashed: Bool = true) async throws {
         _ = try await delete(path: "/books/\(id)", queryItems: [
-            URLQueryItem(name: "only_trashed", value: "true"),
+            URLQueryItem(name: "only_trashed", value: String(onlyTrashed)),
         ])
     }
 

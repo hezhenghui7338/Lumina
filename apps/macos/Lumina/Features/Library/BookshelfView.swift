@@ -619,8 +619,9 @@ struct BookshelfView: View {
                                     onReclassify: { Task { await reclassify(book.id) } },
                                     onResegment: { presentResegment(for: book) },
                                     onExport: { presentExport(for: book) },
-                                    onDelete: { handleDelete(book) },
-            onRestore: { Task { await performLifecycle([book.id], action: .restore) } },
+                                    onMoveToTrash: { Task { await performLifecycle([book.id], action: .trash) } },
+                                    onDelete: { preparePermanentDelete(book) },
+                                    onRestore: { Task { await performLifecycle([book.id], action: .restore) } },
                                     onRate: { stars in
                                         Task { await setRating(book, stars: stars) }
                                     },
@@ -676,7 +677,8 @@ struct BookshelfView: View {
             onReclassify: { Task { await reclassify(book.id) } },
             onResegment: { presentResegment(for: book) },
             onExport: { presentExport(for: book) },
-            onDelete: { handleDelete(book) },
+            onMoveToTrash: { Task { await performLifecycle([book.id], action: .trash) } },
+            onDelete: { preparePermanentDelete(book) },
             onRestore: { Task { await performLifecycle([book.id], action: .restore) } },
             onRate: { stars in
                 Task { await setRating(book, stars: stars) }
@@ -884,10 +886,9 @@ struct BookshelfView: View {
         checkedBookIds.formUnion(viewModel.pagedBooks.filter(\.canStartSummarize).map(\.id))
     }
 
-    private func handleDelete(_ book: BookSummary) {
+    private func preparePermanentDelete(_ book: BookSummary) {
         guard !lifecycleBusy else { return }
-        if book.isTrashed { bookPendingDelete = book }
-        else { Task { await performLifecycle([book.id], action: .trash) } }
+        bookPendingDelete = book
     }
 
     private func preparePermanentDelete(_ ids: [String]) {
@@ -912,7 +913,7 @@ struct BookshelfView: View {
 
     private func confirmDelete(_ book: BookSummary) async {
         bookPendingDelete = nil
-        await performLifecycle([book.id], action: .delete)
+        await performLifecycle([book.id], action: .delete(onlyTrashed: book.isTrashed))
     }
 
     private func presentRename(_ book: BookSummary) {
@@ -933,7 +934,7 @@ struct BookshelfView: View {
     }
 
     private func confirmBatchDelete(_ ids: [String]) async {
-        await performLifecycle(ids, action: .delete)
+        await performLifecycle(ids, action: .delete(onlyTrashed: true))
     }
 
     private func batchSetFavorite(isFavorite: Bool) async {

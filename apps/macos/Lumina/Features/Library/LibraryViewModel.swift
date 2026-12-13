@@ -622,14 +622,17 @@ final class LibraryViewModel: ObservableObject {
     }
 
     func deleteBook(id: String, using core: CoreClient) async throws {
-        try await performBookLifecycle(ids: [id], using: core, action: .delete)
+        try await performBookLifecycle(ids: [id], using: core, action: .delete(onlyTrashed: true))
     }
 
     func deleteBooks(ids: [String], using core: CoreClient) async throws {
-        try await performBookLifecycle(ids: ids, using: core, action: .delete)
+        try await performBookLifecycle(ids: ids, using: core, action: .delete(onlyTrashed: true))
     }
 
-    enum BookLifecycleAction { case trash, restore, delete }
+    enum BookLifecycleAction {
+        case trash, restore
+        case delete(onlyTrashed: Bool)
+    }
 
     func performBookLifecycle(ids: [String], using core: CoreClient, action: BookLifecycleAction) async throws {
         guard !ids.isEmpty, !lifecycleInFlight else { return }
@@ -641,11 +644,14 @@ final class LibraryViewModel: ObservableObject {
         for id in ids {
             do {
                 let updated: BookSummary?
-                if action == .delete {
-                    try await core.deleteBook(id: id)
+                switch action {
+                case .delete(let onlyTrashed):
+                    try await core.deleteBook(id: id, onlyTrashed: onlyTrashed)
                     updated = nil
-                } else {
-                    updated = try await core.setBookTrashed(id: id, trashed: action == .trash)
+                case .trash:
+                    updated = try await core.setBookTrashed(id: id, trashed: true)
+                case .restore:
+                    updated = try await core.setBookTrashed(id: id, trashed: false)
                 }
                 books.removeAll { $0.id == id }
                 trashBooks.removeAll { $0.id == id }

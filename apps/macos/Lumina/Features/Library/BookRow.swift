@@ -12,6 +12,7 @@ struct BookRow: View {
     let onReclassify: () -> Void
     let onResegment: () -> Void
     let onExport: () -> Void
+    let onMoveToTrash: () -> Void
     let onDelete: () -> Void
     var onRestore: (() -> Void)? = nil
     var onRate: ((Int) -> Void)? = nil
@@ -96,6 +97,7 @@ struct BookRow: View {
                 onReclassify: onReclassify,
                 onResegment: onResegment,
                 onExport: onExport,
+                onMoveToTrash: onMoveToTrash,
                 onDelete: onDelete,
                 onRestore: onRestore,
                 onStartSummarize: onStartSummarize,
@@ -200,6 +202,7 @@ func bookLibraryContextMenu(
     onReclassify: @escaping () -> Void,
     onResegment: @escaping () -> Void,
     onExport: @escaping () -> Void,
+    onMoveToTrash: @escaping () -> Void,
     onDelete: @escaping () -> Void,
     onRestore: (() -> Void)? = nil,
     onStartSummarize: ((SummaryTier) -> Void)? = nil,
@@ -207,10 +210,6 @@ func bookLibraryContextMenu(
 ) -> some View {
     if book.isTrashed {
         if let onRestore { Button("恢复到书架", action: onRestore) }
-        Button("导出 Markdown 摘要…", action: onExport)
-            .disabled(!LibraryBookContextMenuPolicy.isEnabled(.exportMarkdown, for: book))
-        Divider()
-        Button("彻底删除…", role: .destructive, action: onDelete)
     } else {
         Button(book.isFavorite ? "取消收藏" : "收藏", action: onToggleFavorite)
         Button("重命名", action: onRename)
@@ -225,11 +224,14 @@ func bookLibraryContextMenu(
         }
         Button("整书重新分段", action: onResegment)
             .disabled(!LibraryBookContextMenuPolicy.isEnabled(.resegment, for: book))
-        Button("导出 Markdown 摘要…", action: onExport)
-            .disabled(!LibraryBookContextMenuPolicy.isEnabled(.exportMarkdown, for: book))
-        Divider()
-        Button("移入垃圾桶", role: .destructive, action: onDelete)
     }
+    Button("导出 Markdown 摘要…", action: onExport)
+        .disabled(!LibraryBookContextMenuPolicy.isEnabled(.exportMarkdown, for: book))
+    Divider()
+    if LibraryBookContextMenuPolicy.isEnabled(.moveToTrash, for: book) {
+        Button("移入垃圾桶", role: .destructive, action: onMoveToTrash)
+    }
+    Button("彻底删除…", role: .destructive, action: onDelete)
 }
 
 struct BookSummaryStateBadge: View {

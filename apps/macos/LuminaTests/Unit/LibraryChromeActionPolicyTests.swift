@@ -38,7 +38,7 @@ final class LibraryChromeActionPolicyTests: XCTestCase {
         )
         XCTAssertEqual(
             LibraryBookContextMenuPolicy.actions(for: ready),
-            [.favorite, .rename, .reclassify, .resegment, .exportMarkdown, .delete]
+            [.favorite, .rename, .reclassify, .resegment, .exportMarkdown, .moveToTrash, .delete]
         )
         XCTAssertTrue(LibraryBookContextMenuPolicy.isEnabled(.resegment, for: ready))
 
@@ -63,6 +63,20 @@ final class LibraryChromeActionPolicyTests: XCTestCase {
             LibraryBookContextMenuPolicy.actions(for: processing).contains(.resegment)
         )
         XCTAssertFalse(LibraryBookContextMenuPolicy.isEnabled(.resegment, for: processing))
+    }
+
+    func testLibraryContextMenuOffersPermanentDeleteOnShelfAndInTrash() {
+        var book = BookSummary(id: "b1", title: "Ready", status: "reading", segment_count: 4)
+        XCTAssertTrue(LibraryBookContextMenuPolicy.isEnabled(.moveToTrash, for: book))
+        XCTAssertTrue(LibraryBookContextMenuPolicy.isEnabled(.delete, for: book))
+
+        book.trashed_at = "2026-11-14T00:00:00Z"
+        XCTAssertEqual(
+            LibraryBookContextMenuPolicy.actions(for: book),
+            [.restore, .exportMarkdown, .delete]
+        )
+        XCTAssertFalse(LibraryBookContextMenuPolicy.isEnabled(.moveToTrash, for: book))
+        XCTAssertTrue(LibraryBookContextMenuPolicy.isEnabled(.delete, for: book))
     }
 
     func testLibraryContextMenu_alwaysOffersRename() {
