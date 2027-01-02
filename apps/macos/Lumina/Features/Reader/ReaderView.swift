@@ -19,9 +19,19 @@ enum ReaderChatScope: String, CaseIterable, Identifiable {
 struct ReaderView: View {
     let bookId: String
     var initialSegmentIndex: Int? = nil
+    var opensForLookup = false
+    var initialReadingPlace: ReadingPlace?
     @Binding var readerOverlayActive: Bool
     var onReturnToBookshelf: () -> Void = {}
     var onImport: () -> Void = {}
+    var lookupRequest: ReaderLookupRequest?
+    var readingOrigin: ReadingPlace?
+    var onBeginLookup: (ReadingPlace) -> Void = { _ in }
+    var onHandleLookup: (ReaderLookupRequest) -> Void = { _ in }
+    var onFinishLookup: () -> Void = {}
+    var onReturnToOtherBook: (ReadingPlace) -> Void = { _ in }
+    var onConsumeEntry: () -> Void = {}
+    var onUnavailableReturn: () -> Void = {}
     @EnvironmentObject private var core: CoreClient
     @EnvironmentObject private var theme: ThemeManager
     @EnvironmentObject private var tour: OnboardingTourController
@@ -34,17 +44,37 @@ struct ReaderView: View {
     init(
         bookId: String,
         initialSegmentIndex: Int? = nil,
+        opensForLookup: Bool = false,
+        initialReadingPlace: ReadingPlace? = nil,
         readerOverlayActive: Binding<Bool> = .constant(false),
         libraryViewModel: LibraryViewModel,
         onReturnToBookshelf: @escaping () -> Void = {},
-        onImport: @escaping () -> Void = {}
+        onImport: @escaping () -> Void = {},
+        lookupRequest: ReaderLookupRequest? = nil,
+        readingOrigin: ReadingPlace? = nil,
+        onBeginLookup: @escaping (ReadingPlace) -> Void = { _ in },
+        onHandleLookup: @escaping (ReaderLookupRequest) -> Void = { _ in },
+        onFinishLookup: @escaping () -> Void = {},
+        onReturnToOtherBook: @escaping (ReadingPlace) -> Void = { _ in },
+        onConsumeEntry: @escaping () -> Void = {},
+        onUnavailableReturn: @escaping () -> Void = {}
     ) {
         self.bookId = bookId
         self.initialSegmentIndex = initialSegmentIndex
+        self.opensForLookup = opensForLookup
+        self.initialReadingPlace = initialReadingPlace
         _readerOverlayActive = readerOverlayActive
         _libraryViewModel = ObservedObject(wrappedValue: libraryViewModel)
         self.onReturnToBookshelf = onReturnToBookshelf
         self.onImport = onImport
+        self.lookupRequest = lookupRequest
+        self.readingOrigin = readingOrigin
+        self.onBeginLookup = onBeginLookup
+        self.onHandleLookup = onHandleLookup
+        self.onFinishLookup = onFinishLookup
+        self.onReturnToOtherBook = onReturnToOtherBook
+        self.onConsumeEntry = onConsumeEntry
+        self.onUnavailableReturn = onUnavailableReturn
     }
     @State private var expandedSourceSegments: Set<Int> = []
     @State private var expandedSummarySegments: Set<Int> = []
@@ -52,11 +82,14 @@ struct ReaderView: View {
     /// The segment pinned to the top of the viewport. Single source of truth for
     /// reading progress while the seek gate is armed: SwiftUI writes it while
     /// scrolling; intentional jumps freeze commits until three further pins.
-    /// Every jump still assigns here — nothing else may move the scroll view.
+    /// Every segment jump assigns here before any explicit offset restoration.
     @State private var topSegmentIdx: Int?
     /// While true, `scrollPosition` does not force the pinned segment to `.top`,
     /// so ↑/↓ can pixel-scroll mid-segment; SwiftUI may still write the binding.
     @State private var freeKeyboardScroll = false
+    @State private var readingViewport = ReadingViewport()
+    @State private var pendingReadingReturn: ReadingPlace?
+    @State private var originalSearchDeparture: ReadingPlace?
     @State private var readerGlobalFrame: CGRect = .null
     @State private var overlay: ReaderOverlay = .none
     @State private var overlayEngaged = false
@@ -591,22 +624,31 @@ struct ReaderView: View {
 
             Spacer(minLength: 8)
 
-            if !viewModel.displayBookTitle.isEmpty {
+            if !readerDisplayTitle.isEmpty {
                 Button {
                     Task {
                         await viewModel.flushProgressSave()
                         onReturnToBookshelf()
                     }
                 } label: {
-                    Text(viewModel.displayBookTitle)
+                    Text(readerDisplayTitle)
                         .lineLimit(1)
                         .truncationMode(.tail)
                         .frame(maxWidth: ReaderChromeBarMetrics.titleMaxWidth, alignment: .center)
                 }
                 .readerChromeTextAction()
                 .layoutPriority(-1)
-                .help("返回书架")
-                .accessibilityLabel("返回书架")
+                .help(readerTitleHelp)
+                .accessibilityLabel(readerDisplayTitle)
+                .accessibilityHint("返回书架")
+                .contextMenu {
+                    if let original = readerOriginalTitle {
+                        Button("复制原书名") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(original, forType: .string)
+                        }
+                    }
+                }
 
                 Spacer(minLength: 8)
             }
@@ -746,6 +788,22 @@ struct ReaderView: View {
         // Disabled buttons are not hit-testable, so the bar must swallow the
         // clicks that fall between them instead of leaking them to the feed.
         .absorbsReaderChromeClicks()
+    }
+
+    private var currentShelfBook: BookSummary? {
+        libraryViewModel.books.first { $0.id == bookId }
+            ?? libraryViewModel.trashBooks.first { $0.id == bookId }
+    }
+
+    private var readerDisplayTitle: String { currentShelfBook?.primaryTitle ?? viewModel.displayBookTitle }
+
+    private var readerOriginalTitle: String? { currentShelfBook?.original_title ?? viewModel.originalBookTitle }
+
+    private var readerTitleHelp: String {
+        if let original = readerOriginalTitle, original != readerDisplayTitle {
+            return "\(readerDisplayTitle)\n\(original)\n点击返回书架"
+        }
+        return "\(readerDisplayTitle)\n点击返回书架"
     }
 
     private var readerBottomBarOverlay: some View {
@@ -983,19 +1041,23 @@ struct ReaderView: View {
         // Above the segment cover so a catalog jump still shows the offer
         // while the cover is dismissing. Hugs banner height under the chrome
         // spacer; chrome is drawn after this so top-bar clicks stay live.
-        if let offer = viewModel.progressReturnOffer {
+        if let savedIndex = readingOrigin?.index ?? viewModel.progressReturnOffer?.savedIndex {
             VStack(spacing: 0) {
                 Color.clear
                     .frame(height: ReaderChromeBarMetrics.height)
                     .allowsHitTesting(false)
                 ProgressReturnBanner(
-                    savedIndex: offer.savedIndex,
+                    savedIndex: savedIndex,
+                    originIsOtherBook: readingOrigin.map { $0.bookID != bookId } ?? false,
+                    showsReadingOrigin: readingOrigin != nil,
+                    canStay: viewModel.progressPhase.recordsProgress && viewModel.selectedIdx != nil,
                     onReturn: { confirmProgressReturn() },
                     onStay: {
                         let idx = topSegmentIdx
                             ?? viewModel.selectedIdx
-                            ?? offer.savedIndex
-                        viewModel.dismissProgressReturnOffer(at: idx)
+                            ?? savedIndex
+                        onFinishLookup()
+                        viewModel.dismissProgressReturnOffer(at: idx, core: core)
                     }
                 )
                 .readingColumn()
@@ -1146,7 +1208,9 @@ struct ReaderView: View {
                         segmentCount: viewModel.segments.count,
                         contentMode: mode == .original ? "original" : "summary"
                     )
-                    ReaderPreferences.setContentMode(mode, for: bookId)
+                    if !originalSearchExpanded {
+                        ReaderPreferences.setContentMode(mode, for: bookId)
+                    }
                     viewModel.setContentMode(mode)
                     if mode == .original {
                         if suppressContentModeSourcePrefetch {
@@ -1169,26 +1233,18 @@ struct ReaderView: View {
                 resetOriginalSearch(clearQuery: true)
                 contentMode = ReaderPreferences.contentMode(for: bookId)
                 viewModel.setContentMode(contentMode)
-                topSegmentIdx = nil
-                // The resume index is delivered before the segments are published so
-                // the feed's very first layout already renders at the saved segment.
-                await viewModel.load(
-                    bookId: bookId,
-                    core: core,
-                    initialSegmentIndex: initialSegmentIndex
-                ) { resumeIdx in
-                    topSegmentIdx = resumeIdx
-                }
-                readerContentFocused = true
-                if contentMode == .original, let idx = viewModel.selectedIdx {
-                    viewModel.prefetchSources(around: idx, core: core, radius: 5)
-                }
-                if let idx = viewModel.selectedIdx {
-                    viewModel.prefetchSummaries(around: idx, core: core, radius: 5)
-                }
-                listenSession.updateSegmentCount(viewModel.segments.count)
+                guard await loadReader() else { return }
                 if let settings = try? await core.fetchSettings() {
                     ListenPreferences.syncFromSettings(settings.models.tts)
+                }
+            }
+            .onChange(of: lookupRequest, initial: true) { _, request in
+                guard let request else { return }
+                handleLookup(request)
+            }
+            .task(id: pendingReadingReturn) {
+                if let pendingReadingReturn {
+                    await restoreReadingOffset(pendingReadingReturn)
                 }
             }
             .onChange(of: scenePhase) { _, phase in
@@ -1211,6 +1267,39 @@ struct ReaderView: View {
                     viewModel.cancelAllTasks()
                 }
             }
+    }
+
+    @discardableResult
+    private func loadReader() async -> Bool {
+        topSegmentIdx = nil
+        // Set the pin before publishing the segments to the feed.
+        await viewModel.load(
+            bookId: bookId,
+            core: core,
+            initialSegmentIndex: initialSegmentIndex,
+            opensForLookup: opensForLookup ? true : nil,
+            initialReadingPlace: initialReadingPlace,
+            confirmsPrimaryReading: !tour.isActive
+        ) { resumeIdx in
+            topSegmentIdx = resumeIdx
+        }
+        guard !Task.isCancelled else { return false }
+        if viewModel.returnBookIsUnavailable {
+            onUnavailableReturn()
+            return false
+        }
+        guard viewModel.loadError == nil else { return false }
+        if let initialReadingPlace {
+            restoreReadingPlace(initialReadingPlace, useOpeningPin: true)
+        }
+        if !viewModel.segments.isEmpty { onConsumeEntry() }
+        readerContentFocused = true
+        if let idx = viewModel.selectedIdx {
+            if contentMode == .original { viewModel.prefetchSources(around: idx, core: core, radius: 5) }
+            viewModel.prefetchSummaries(around: idx, core: core, radius: 5)
+        }
+        listenSession.updateSegmentCount(viewModel.segments.count)
+        return true
     }
 
     // MARK: - Shortcuts
@@ -1446,14 +1535,7 @@ struct ReaderView: View {
                 .font(.body)
                 .foregroundStyle(theme.readerPaper.textSecondary)
             Button("重试") {
-                Task {
-                    await viewModel.reload(
-                        core: core,
-                        initialSegmentIndex: initialSegmentIndex
-                    ) { resumeIdx in
-                        topSegmentIdx = resumeIdx
-                    }
-                }
+                Task { await loadReader() }
             }
             .buttonStyle(.borderedProminent)
             .tint(LuminaTheme.accent)
@@ -1686,6 +1768,11 @@ struct ReaderView: View {
                     ? listenSession.activeHighlight : nil
             )
             .readerSelectionNoteAnchor(ReaderSelectionNoteAnchor(bookId: bookId, segmentId: nil))
+            .background {
+                ReadingViewportMarker(index: BookReadingItem.introIndex, viewport: readingViewport)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
             .id(BookReadingItem.introIndex)
         }
     }
@@ -1799,7 +1886,8 @@ struct ReaderView: View {
                 ? listenSession.activeHighlight
                 : nil,
             illustrationURL: { assetId in core.assetURL(bookId: bookId, assetId: assetId) },
-            usesLightweightOriginalText: focusFeed
+            usesLightweightOriginalText: focusFeed,
+            readingViewport: focusFeed ? nil : readingViewport
         )
         .equatable()
         .readerSelectionNoteAnchor(
@@ -1861,7 +1949,9 @@ struct ReaderView: View {
         suspendProgress: Bool = true,
         animated: Bool = true
     ) {
+        pendingReadingReturn = nil
         if suspendProgress {
+            if idx != topSegmentIdx { rememberReadingPlace() }
             viewModel.beginProgressSeek(at: idx)
         }
         viewModel.selectedIdx = idx
@@ -1870,14 +1960,111 @@ struct ReaderView: View {
     }
 
     private func confirmProgressReturn() {
+        if let readingOrigin {
+            onFinishLookup()
+            if readingOrigin.bookID == bookId {
+                restoreReadingPlace(readingOrigin)
+            } else {
+                onReturnToOtherBook(readingOrigin)
+            }
+            return
+        }
         guard let target = viewModel.confirmProgressReturn() else { return }
         navigateToSegment(target, suspendProgress: false)
     }
 
+    private func currentReadingPlace() -> ReadingPlace? {
+        guard let index = topSegmentIdx ?? viewModel.selectedIdx, !viewModel.segments.isEmpty else { return nil }
+        let segmentID = viewModel.currentSegment?.idx == index
+            ? viewModel.currentSegment?.id
+            : viewModel.segments.first(where: { $0.idx == index })?.id
+        guard index == BookReadingItem.introIndex || segmentID != nil else { return nil }
+        return ReadingPlace(
+            bookID: bookId,
+            index: index,
+            segmentID: segmentID,
+            offset: readingViewport.offset(for: index) ?? 0,
+            mode: contentMode,
+            sourceExpanded: expandedSourceSegments.contains(index),
+            summaryExpanded: expandedSummarySegments.contains(index),
+            sourceOffset: readingViewport.offset(for: index, insideSource: true)
+        )
+    }
+
+    private func rememberReadingPlace(_ departure: ReadingPlace? = nil) {
+        guard readingOrigin == nil, let place = departure ?? currentReadingPlace() else { return }
+        onBeginLookup(place)
+    }
+
+    private func handleLookup(_ request: ReaderLookupRequest) {
+        if request.bookID == bookId {
+            if let index = request.index {
+                rememberReadingPlace(originalSearchDeparture)
+                resetOriginalSearch(clearQuery: false)
+                closeOverlay()
+                closeCoverPage()
+                navigateToSegment(index)
+            }
+        } else {
+            rememberReadingPlace(originalSearchDeparture)
+        }
+        onHandleLookup(request)
+    }
+
+    private func restoreReadingPlace(_ place: ReadingPlace, useOpeningPin: Bool = false) {
+        resetOriginalSearch(clearQuery: false)
+        closeOverlay()
+        closeCoverPage()
+        contentMode = place.mode
+        let target = place.targetIndex(in: viewModel.segments)
+        if !useOpeningPin, let index = target ?? viewModel.savedReadingIndex {
+            viewModel.endProgressSeek()
+            navigateToSegment(index, suspendProgress: false, animated: false)
+        }
+        guard let target else { return }
+        if place.sourceExpanded { expandedSourceSegments.insert(target) }
+        else { expandedSourceSegments.remove(target) }
+        if place.summaryExpanded { expandedSummarySegments.insert(target) }
+        else { expandedSummarySegments.remove(target) }
+        if target >= 0, place.mode == .original || place.sourceExpanded {
+            viewModel.fetchSource(idx: target, core: core)
+        }
+        pendingReadingReturn = place
+    }
+
+    private func restoreReadingOffset(_ place: ReadingPlace) async {
+        guard let target = place.targetIndex(in: viewModel.segments) else { return }
+        defer {
+            if pendingReadingReturn == place { pendingReadingReturn = nil }
+        }
+        // SwiftUI first mounts the selected segment. Wait briefly for the text
+        // to replace its placeholder, then release the pin for one offset move.
+        let showsSource = place.mode == .original ? !place.summaryExpanded : place.sourceExpanded
+        for attempt in 0..<25 {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            guard !Task.isCancelled, pendingReadingReturn == place else { return }
+            guard topSegmentIdx == target, viewModel.progressPhase.recordsProgress,
+                  readingViewport.offset(for: target) != nil else { continue }
+            if target >= 0, place.offset > 0 || place.sourceOffset != nil, attempt < 24 {
+                if showsSource && viewModel.cachedSource(for: target) == nil { continue }
+                if !showsSource && viewModel.isSummaryLoading(for: target) { continue }
+                if place.sourceOffset != nil, readingViewport.offset(for: target, insideSource: true) == nil {
+                    continue
+                }
+            }
+            freeKeyboardScroll = true
+            try? await Task.sleep(nanoseconds: 30_000_000)
+            guard !Task.isCancelled, pendingReadingReturn == place else { return }
+            readingViewport.restore(place.offset, at: target)
+            if let sourceOffset = place.sourceOffset {
+                readingViewport.restore(sourceOffset, at: target, insideSource: true)
+            }
+            return
+        }
+    }
+
     private func selectSidebarSegment(_ idx: Int) {
-        viewModel.beginProgressSeek(at: idx)
-        viewModel.selectedIdx = idx
-        jump(to: idx)
+        navigateToSegment(idx)
         closeCoverPage()
     }
 
@@ -2062,6 +2249,7 @@ struct ReaderView: View {
             refreshToken: notesRefreshToken,
             onSelectSegment: { idx in
                 navigateToSegment(idx)
+                closeOverlay()
             }
         )
         .frame(width: notesWidth)
@@ -2353,6 +2541,7 @@ struct ReaderView: View {
     }
 
     private func openOriginalSearch() {
+        originalSearchDeparture = currentReadingPlace()
         setChromeMode(.revealed)
         originalSearchExpanded = true
         originalSearchPhase = .list
@@ -2391,6 +2580,7 @@ struct ReaderView: View {
         originalSearchIndex = 0
         originalSearchLastQuery = ""
         originalSearchTruncated = false
+        originalSearchDeparture = nil
         readerContentFocused = true
         // Restore full catalog feed at the last hit (one jump, not 22 far seeks).
         if let landing {
@@ -2418,6 +2608,7 @@ struct ReaderView: View {
         originalSearchIndex = 0
         originalSearchLastQuery = ""
         originalSearchTruncated = false
+        originalSearchDeparture = nil
         if clearQuery {
             originalSearchQuery = ""
         }
@@ -2560,6 +2751,8 @@ struct ReaderView: View {
     private func locateOriginalSearchHit() {
         guard originalSearchHits.indices.contains(originalSearchIndex) else { return }
         let hit = originalSearchHits[originalSearchIndex]
+        pendingReadingReturn = nil
+        rememberReadingPlace(originalSearchDeparture)
         let currentIdx = topSegmentIdx ?? viewModel.selectedIdx
         let kind = OriginalSearchHighlight.locateKind(
             hitSegmentIndex: hit.segment_index,
@@ -2767,6 +2960,58 @@ private struct ReaderGlobalFrameKey: PreferenceKey {
     static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
         let next = nextValue()
         if !next.isNull { value = next }
+    }
+}
+
+/// Measured only on explicit lookup/return. Scroll progress continues to come
+/// from the feed's pinned segment, never from the geometry of these markers.
+@MainActor
+final class ReadingViewport {
+    private let rows = NSMapTable<NSNumber, NSView>.strongToWeakObjects()
+    private let sourcePanels = NSMapTable<NSNumber, NSView>.strongToWeakObjects()
+
+    func register(_ view: NSView, index: Int, insideSource: Bool) {
+        let marks = insideSource ? sourcePanels : rows
+        marks.setObject(view, forKey: NSNumber(value: index))
+    }
+
+    func offset(for index: Int, insideSource: Bool = false) -> CGFloat? {
+        guard let (scroll, row) = position(of: index, insideSource: insideSource) else { return nil }
+        return ReadingContinuity.clampedOffset(offset(in: scroll.contentView, from: row), rowHeight: row.height)
+    }
+
+    func restore(_ offset: CGFloat, at index: Int, insideSource: Bool = false) {
+        guard let (scroll, row) = position(of: index, insideSource: insideSource) else { return }
+        let clip = scroll.contentView
+        let target = ReadingContinuity.clampedOffset(offset, rowHeight: row.height)
+        let delta = target - self.offset(in: clip, from: row)
+        var proposed = clip.bounds
+        proposed.origin.y += clip.isFlipped ? delta : -delta
+        clip.scroll(to: clip.constrainBoundsRect(proposed).origin)
+        scroll.reflectScrolledClipView(clip)
+    }
+
+    private func position(of index: Int, insideSource: Bool) -> (NSScrollView, CGRect)? {
+        let marks = insideSource ? sourcePanels : rows
+        guard let marker = marks.object(forKey: NSNumber(value: index)), marker.window != nil,
+              let scroll = marker.enclosingScrollView, marker.bounds.height > 0 else { return nil }
+        return (scroll, scroll.contentView.convert(marker.bounds, from: marker))
+    }
+
+    private func offset(in clip: NSClipView, from row: CGRect) -> CGFloat {
+        clip.isFlipped ? clip.bounds.minY - row.minY : row.maxY - clip.bounds.maxY
+    }
+}
+
+struct ReadingViewportMarker: NSViewRepresentable {
+    let index: Int
+    let viewport: ReadingViewport
+    var insideSource = false
+
+    func makeNSView(context: Context) -> NSView { NSView() }
+
+    func updateNSView(_ view: NSView, context: Context) {
+        viewport.register(view, index: index, insideSource: insideSource)
     }
 }
 
@@ -3320,11 +3565,16 @@ final class ReaderViewModel: ObservableObject {
     /// Non-blocking "return to last progress" offer while seeking after a jump.
     @Published private(set) var progressReturnOffer: ProgressReturnOffer?
     private var progressCommitGate = ReadingProgressCommitGate()
+    private var openingForLookup = false
+    private var lookupSavedIndex: Int?
+    private(set) var returnBookIsUnavailable = false
     private(set) var restoreTarget: Int?
     private var restoreSettleTask: Task<Void, Never>?
     private var bookLanguage: String?
     private var bookTargetLanguage: String?
     @Published private(set) var bookTitle: String?
+    @Published private(set) var chineseBookTitle: String?
+    @Published private(set) var originalBookTitle: String?
     private var globalTargetLanguage = "zh-CN"
     private var bookId = ""
     private var eventTask: Task<Void, Never>?
@@ -3686,6 +3936,9 @@ final class ReaderViewModel: ObservableObject {
         bookId: String,
         core: CoreClient,
         initialSegmentIndex: Int? = nil,
+        opensForLookup: Bool? = nil,
+        initialReadingPlace: ReadingPlace? = nil,
+        confirmsPrimaryReading: Bool = false,
         onResume: (Int?) -> Void = { _ in }
     ) async {
         await flushProgressSave()
@@ -3716,6 +3969,8 @@ final class ReaderViewModel: ObservableObject {
         bookLanguage = nil
         bookTargetLanguage = nil
         bookTitle = nil
+        chineseBookTitle = nil
+        originalBookTitle = nil
         globalTargetLanguage = "zh-CN"
         bookStatus = "unread"
         isTrashed = false
@@ -3731,6 +3986,9 @@ final class ReaderViewModel: ObservableObject {
         progressCommitGate.reset()
         progressReturnOffer = nil
         restoreTarget = nil
+        openingForLookup = opensForLookup ?? openingForLookup
+        lookupSavedIndex = nil
+        returnBookIsUnavailable = false
         self.bookId = bookId
         ReadingProgressStore.shared.attach(core: core)
         do {
@@ -3742,6 +4000,11 @@ final class ReaderViewModel: ObservableObject {
             try Task.checkCancellation()
             bookStatus = book.status
             isTrashed = book.isTrashed
+            if initialReadingPlace != nil, book.isTrashed || book.isSegmenting || book.isIngestFailed {
+                returnBookIsUnavailable = true
+                progressPhase = .reading
+                return
+            }
             isResegmenting = book.processing_kind == "resegment"
             indexStatus = book.index_status ?? "idle"
             bookSummariesComplete = book.hasCompletedSummary
@@ -3749,6 +4012,8 @@ final class ReaderViewModel: ObservableObject {
                 chatScope = .segment
             }
             bookTitle = book.title
+            chineseBookTitle = book.chinese_title
+            originalBookTitle = book.original_title
             globalTargetLanguage = settings.target_language
             eventTask = core.subscribeEvents(bookId: bookId) { [weak self] event in
                 Task { @MainActor in
@@ -3761,10 +4026,14 @@ final class ReaderViewModel: ObservableObject {
             }
 
             async let introTask: Void = refreshBookIntro(core: core)
-            async let openTask = core.openBook(id: bookId)
             // Compat full slim catalog (no around) — intentional d383158 rollback.
             async let listTask = core.listSegments(bookId: bookId)
-            let open = try await openTask
+            let serverIndex: Int
+            if openingForLookup {
+                serverIndex = book.current_segment_index ?? 0
+            } else {
+                serverIndex = try await core.openBook(id: bookId).current_segment_index
+            }
             try Task.checkCancellation()
             let page = try await listTask
             try Task.checkCancellation()
@@ -3775,14 +4044,14 @@ final class ReaderViewModel: ObservableObject {
 
             let saved = ReadingProgressStore.shared.resumeIndex(
                 bookId: bookId,
-                serverIndex: open.current_segment_index,
+                serverIndex: serverIndex,
                 segmentCount: page.total ?? list.count
             )
-            let jumpedIn = initialSegmentIndex != nil
+            let jumpedIn = openingForLookup || initialSegmentIndex != nil
             let opening = BookReadingItem.openingIndex(
                 saved: saved,
                 hasLocalProgress: ReadingProgressStore.shared.position(for: bookId) != nil || book.last_opened_at != nil,
-                explicit: initialSegmentIndex
+                explicit: initialReadingPlace?.targetIndex(in: list) ?? initialSegmentIndex
             )
             let idx: Int? = list.isEmpty ? nil : (
                 opening == BookReadingItem.introIndex ? opening
@@ -3808,13 +4077,14 @@ final class ReaderViewModel: ObservableObject {
                 // ⌘K / note / citation open: keep the pre-jump progress on the
                 // bookshelf; only the feed scrolls to the jump target.
                 let progressIdx = jumpedIn ? saved : idx
-                ReadingProgressStore.shared.hydrate(
-                    bookId: bookId,
-                    index: progressIdx,
-                    total: list.count
-                )
+                if !openingForLookup || book.last_opened_at != nil {
+                    ReadingProgressStore.shared.hydrate(bookId: bookId, index: progressIdx, total: list.count)
+                }
                 if jumpedIn {
-                    beginProgressSeek(at: idx)
+                    lookupSavedIndex = saved
+                    beginProgressSeek(at: idx, keepGateAtSavedIndex: openingForLookup)
+                } else if confirmsPrimaryReading && !isTrashed {
+                    ReaderPreferences.confirmReading(bookID: bookId)
                 }
                 topSegmentSelection = idx
                 selectedIdx = idx
@@ -3830,6 +4100,10 @@ final class ReaderViewModel: ObservableObject {
             return
         } catch {
             progressPhase = .reading
+            let nsError = error as NSError
+            if initialReadingPlace != nil, nsError.domain == "CoreClient", nsError.code == 404 {
+                returnBookIsUnavailable = true
+            }
             loadError = ConnectionError.userMessage(for: error, fallback: "加载失败，请重试。")
         }
     }
@@ -3887,12 +4161,21 @@ final class ReaderViewModel: ObservableObject {
     /// Intentional jump (search / catalog / citation / notes). Freezes progress
     /// commits until three further distinct pins have been read through, and
     /// may show the return-progress offer when leaving the saved position.
-    func beginProgressSeek(at landing: Int) {
-        let saved = ReadingProgressStore.shared.position(for: bookId)?.index
+    var savedReadingIndex: Int? {
+        ReadingProgressStore.shared.position(for: bookId)?.index ?? lookupSavedIndex
+    }
+
+    func beginProgressSeek(at landing: Int, keepGateAtSavedIndex: Bool = false) {
+        let saved = savedReadingIndex
             ?? selectedIdx
             ?? landing
-        _ = progressCommitGate.beginSeek(at: landing, savedIndex: saved)
+        progressCommitGate.beginSeek(at: landing, savedIndex: saved, keepGateAtSavedIndex: keepGateAtSavedIndex)
         syncProgressReturnOffer()
+    }
+
+    func endProgressSeek() {
+        progressCommitGate.reset()
+        progressReturnOffer = nil
     }
 
     /// User chose "返回": clear seek and report the saved index to scroll to.
@@ -3904,10 +4187,24 @@ final class ReaderViewModel: ObservableObject {
 
     /// User chose "留在此处": adopt the current pin as progress and resume
     /// normal recording.
-    func dismissProgressReturnOffer(at currentIdx: Int) {
+    func dismissProgressReturnOffer(at currentIdx: Int, core: CoreClient? = nil) {
         progressCommitGate.adoptHere()
         progressReturnOffer = nil
         guard !bookId.isEmpty, !segments.isEmpty else { return }
+        if !isTrashed {
+            ReaderPreferences.confirmReading(bookID: bookId)
+        }
+        if openingForLookup, let core, !isTrashed {
+            openingForLookup = false
+            let confirmedBookId = bookId
+            Task {
+                guard (try? await core.openBook(id: confirmedBookId)) != nil,
+                      let progress = ReadingProgressStore.shared.position(for: confirmedBookId) else { return }
+                ReadingProgressStore.shared.record(
+                    bookId: confirmedBookId, index: progress.index, total: progress.total, forceSync: true
+                )
+            }
+        }
         ReadingProgressStore.shared.record(
             bookId: bookId,
             index: currentIdx,
@@ -4726,7 +5023,7 @@ final class ReaderViewModel: ObservableObject {
 
     /// Current book title for the reader chrome; empty until the book loads.
     var displayBookTitle: String {
-        bookTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        (chineseBookTitle ?? bookTitle)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     }
 
     func fetchExportMarkdown(

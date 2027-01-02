@@ -21,6 +21,7 @@ from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field, model_validator
 
 from lumina_core.app_state import AppState, default_rss_sources
+from lumina_core.book_titles import MAX_TITLE_LENGTH, can_translate_title, queue_chinese_title
 from lumina_core.config import RESEGMENT_MAX_TARGET_CHARS, RESEGMENT_MIN_TARGET_CHARS
 from lumina_core.models.context_probe import (
     ContextProbeStatus,
@@ -53,6 +54,7 @@ from lumina_core.classify.segment_profile import (
 )
 from lumina_core.classify.book import BOOK_CATEGORIES
 from lumina_core.classify.tasks import run_classify_book, validate_manual_category
+from lumina_core.db.connection import db_transaction
 from lumina_core.db.repos import (
     CATALOG_PAGE_DEFAULT,
     CATALOG_WINDOW_DEFAULT,
@@ -65,6 +67,7 @@ from lumina_core.db.repos import (
     TITLE_USER_SET_KEY,
     _parse_metadata,
     metadata_with_title_user_set,
+    resolve_ingest_title,
 )
 from lumina_core.summarize.intro import intro_public_payload
 from lumina_core.export.markdown import content_disposition_attachment, export_book_markdown
@@ -205,6 +208,8 @@ class BookPatchUpdate(BaseModel):
     is_favorite: bool | None = None
     category: str | None = None
     title: str | None = None
+    original_title: str | None = Field(default=None, max_length=MAX_TITLE_LENGTH)
+    chinese_title: str | None = Field(default=None, max_length=MAX_TITLE_LENGTH)
     rating: int | None = None
 
 
@@ -294,9 +299,15 @@ async def _stop_book_processing(state: AppState, book_id: str) -> None:
     resegment_cancel = state.resegment_cancel_events.get(book_id)
     if resegment_cancel:
         resegment_cancel.set()
+    if title_task := state.title_translation_tasks.get(book_id):
+        title_task.cancel()
+    state.title_translation_failures.discard(book_id)
     await state.job_queue.stop_book(book_id)
-    pending = [by_book[book_id] for by_book in (state.ingest_tasks, state.resegment_tasks)
-               if book_id in by_book]
+    pending = [
+        by_book[book_id]
+        for by_book in (state.ingest_tasks, state.resegment_tasks, state.title_translation_tasks)
+        if book_id in by_book
+    ]
     if pending:
         await asyncio.gather(*pending, return_exceptions=True)
 
@@ -434,6 +445,7 @@ def book_public_dict(
     summarize_queued_count: int | None = None,
     summary_tier: str | None = None,
     processing_kind: str | None = None,
+    title_translation_status: str | None = None,
     models: ModelsConfig | None = None,
     english_chunk_factor: float | None = None,
 ) -> dict[str, Any]:
@@ -479,6 +491,8 @@ def book_public_dict(
         ingest_error.strip() if isinstance(ingest_error, str) and ingest_error.strip() else None
     )
     out["processing_kind"] = processing_kind
+    out["can_translate_title"] = can_translate_title(row)
+    out["title_translation_status"] = title_translation_status if out["can_translate_title"] else None
     out.setdefault("index_status", out.get("index_status") or "idle")
 
     if conn is not None and out.get("id"):
@@ -541,8 +555,19 @@ def _book_public_with_queue(state: AppState, row: dict[str, Any]) -> dict[str, A
             book_id
         ),
         summary_tier=state.job_queue.summary_tier_for_book(book_id),
+        title_translation_status=_title_translation_status(state, book_id),
         **_book_profile_kwargs(state),
     )
+
+
+def _title_translation_status(
+    state: AppState, book_id: str, *, pending_at_read: bool = False
+) -> str | None:
+    if book_id in state.title_translation_failures:
+        return "failed"
+    if pending_at_read or book_id in state.title_translation_tasks:
+        return "pending"
+    return None
 
 
 async def _emit_book_event(state: AppState, book_id: str, payload: dict[str, Any]) -> None:
@@ -655,6 +680,13 @@ def _schedule_ingest(
         status="queued",
     )
 
+    async def _emit(event_book_id: str, payload: dict[str, Any]) -> None:
+        if payload.get("type") == "ingest_complete":
+            book = await asyncio.to_thread(BookRepo(state.conn).get, event_book_id)
+            if book:
+                queue_chinese_title(state, book)
+        await _emit_book_event(state, event_book_id, payload)
+
     async def _run() -> str:
         if not await _await_cpu_lock(state, book_id, cancel_event):
             await asyncio.to_thread(_mark_url_import_failed, state.conn, book_id, "已取消导入")
@@ -674,9 +706,7 @@ def _schedule_ingest(
                 settings=state.settings.model_copy(deep=True),
                 target_language=state.settings.target_language,
                 job_queue=state.job_queue,
-                emit=lambda event_book_id, payload: _emit_book_event(
-                    state, event_book_id, payload
-                ),
+                emit=_emit,
                 schedule_classify=lambda bid: _schedule_classify(state, bid),
                 cancel_event=cancel_event,
             )
@@ -768,20 +798,23 @@ def _schedule_url_fetch(state: AppState, *, book_id: str, canonical_url: str) ->
 
             def _stamp() -> None:
                 repo = BookRepo(state.conn)
-                book = repo.get(book_id)
-                if not book or book.get("status") != "processing":
-                    return
-                meta = _parse_metadata(book)
-                meta["source_url"] = page.final_url or canonical_url
-                meta[TITLE_USER_SET_KEY] = True
-                display = page.title.strip() or canonical_url
-                repo.update(
-                    book_id,
-                    title=display,
-                    file_path=str(dest),
-                    format="md",
-                    metadata_json=meta,
-                )
+                with db_transaction(state.conn):
+                    book = repo.get(book_id)
+                    if not book or book.get("status") != "processing":
+                        return
+                    meta = _parse_metadata(book)
+                    meta["source_url"] = page.final_url or canonical_url
+                    original = book.get("original_title") or page.title.strip() or canonical_url
+                    display = resolve_ingest_title(book, original, meta)
+                    meta[TITLE_USER_SET_KEY] = True
+                    repo.update(
+                        book_id,
+                        title=display,
+                        original_title=original,
+                        file_path=str(dest),
+                        format="md",
+                        metadata_json=meta,
+                    )
 
             await asyncio.to_thread(_stamp)
             current = await asyncio.to_thread(BookRepo(state.conn).get, book_id)
@@ -1108,6 +1141,7 @@ async def import_pasted_text(body: ImportPasteRequest, request: Request) -> dict
     book = books_repo.insert(
         id=book_id,
         title=prepared.title,
+        original_title=prepared.title,
         author=None,
         format="txt",
         file_path=str(dest),
@@ -1153,6 +1187,7 @@ async def list_books(
     try:
         state.job_queue.schedule_resume_orphaned_active()
         live_ids = set(state.ingest_tasks) | set(state.resegment_tasks)
+        titles_pending = set(state.title_translation_tasks)
         active_by_book = state.job_queue.summarize_active_by_book()
 
         def _load_rows() -> list[dict[str, Any]]:
@@ -1204,6 +1239,10 @@ async def list_books(
                     b["id"], "normal"
                 ),
                 processing_kind=_processing_kind(state, b["id"]),
+                # A task can finish while the worker is returning an older row.
+                title_translation_status=_title_translation_status(
+                    state, b["id"], pending_at_read=b["id"] in titles_pending
+                ),
                 **profile_kwargs,
             )
             for b in rows
@@ -1216,6 +1255,13 @@ async def list_books(
         return {"books": result}
     except sqlite3.OperationalError as e:
         raise HTTPException(503, _SCHEMA_STALE_DETAIL) from e
+
+
+@router.post("/books/chinese-titles")
+async def fill_chinese_titles(request: Request) -> dict[str, int]:
+    state = _state(request)
+    books = await asyncio.to_thread(BookRepo(state.conn).list_books)
+    return {"queued": sum(queue_chinese_title(state, book) for book in books)}
 
 
 @router.patch("/books/{book_id}")
@@ -1238,7 +1284,15 @@ async def patch_book(
         if not title:
             raise HTTPException(400, "title cannot be empty")
         updates["title"] = title
-        updates["metadata_json"] = metadata_with_title_user_set(book)
+    if body.original_title is not None:
+        original = body.original_title.strip()
+        if not original:
+            raise HTTPException(400, "原书名不能为空")
+        updates["original_title"] = original
+    if "chinese_title" in body.model_fields_set:
+        updates["chinese_title"] = (body.chinese_title or "").strip() or None
+        updates["chinese_title_source"] = "user"
+        updates["chinese_title_url"] = None
     if "rating" in body.model_fields_set:
         if body.rating is None:
             updates["rating"] = None
@@ -1251,14 +1305,30 @@ async def patch_book(
         return _book_public_with_queue(state, book)
 
     def _persist() -> dict[str, Any] | None:
-        repo.update(book_id, **updates)
-        updated = repo.get(book_id)
-        if updated and "title" in updates:
-            index_book(state.conn, updated)
-        return updated
+        with db_transaction(state.conn):
+            state.conn.execute("BEGIN IMMEDIATE")
+            latest = repo.get(book_id)
+            if latest is None:
+                return None
+            if body.title is not None:
+                updates["metadata_json"] = metadata_with_title_user_set(latest)
+                updates.setdefault("chinese_title", None)
+                updates["chinese_title_source"] = "user"
+                updates["chinese_title_url"] = None
+            elif "original_title" in updates and latest.get("original_title") == latest["title"]:
+                updates["title"] = updates["original_title"]
+            repo.update(book_id, **updates)
+            updated = repo.get(book_id)
+            if updated and "title" in updates:
+                index_book(state.conn, updated)
+            return updated
 
     updated = await asyncio.to_thread(_persist)
-    return _book_public_with_queue(state, updated)  # type: ignore[arg-type]
+    if updated is None:
+        raise HTTPException(404, "Book not found")
+    if not can_translate_title(updated):
+        state.title_translation_failures.discard(book_id)
+    return _book_public_with_queue(state, updated)
 
 
 @router.post("/books/{book_id}/trash")
@@ -1497,6 +1567,7 @@ async def get_book(book_id: str, request: Request) -> dict[str, Any]:
             book_id
         ),
         processing_kind=_processing_kind(state, book_id),
+        title_translation_status=_title_translation_status(state, book_id),
         **_book_profile_kwargs(state),
     )
 

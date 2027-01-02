@@ -686,7 +686,7 @@ Sidecar 绑定 `127.0.0.1` only；无认证（本机进程）。
 | PATCH | `/books/{id}` | 更新收藏 / 分类 / 标题 |
 | POST | `/books/{id}/trash` | 幂等移入垃圾桶并停止后台任务；返回包含 `trashed_at` 的书籍 |
 | POST | `/books/{id}/restore` | 幂等恢复，保留资料且不自动续跑摘要 |
-| DELETE | `/books/{id}` | 彻底删除书及本地副本、摘要、笔记、聊天；macOS 传 `only_trashed=true`，已恢复的书返回 409，避免确认期间的状态变化导致误删 |
+| DELETE | `/books/{id}` | 彻底删除书及本地副本、摘要、笔记、聊天。macOS 从书架删除传 `only_trashed=false`；从垃圾桶删除传 `only_trashed=true`，已恢复的书返回 409 |
 | POST | `/books/{id}/classify` | 后台 LLM 重新分类 |
 | GET | `/books/{id}` | 书籍详情 |
 | PATCH | `/books/{id}/reading-progress` | 更新阅读进度；`segment_index=-1` 表示 AI 导读，`0...N-1` 表示正文段 |

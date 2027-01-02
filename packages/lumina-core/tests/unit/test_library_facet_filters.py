@@ -90,8 +90,11 @@ def test_opening_another_book_is_not_blocked_by_segmenting():
         encoding="utf-8"
     )
     assert "var canOpenInReader: Bool { !isIngestFailed }" in core
+    default_sse = core.split("private static let defaultSSESession: URLSession = {", 1)[1].split("}()", 1)[0]
+    assert "return URLSession(configuration: config)" in default_sse
+    assert "self.sseSession = sseSession ?? Self.defaultSSESession" in core
     subscribe = core.split("func subscribeEvents", 1)[1].split("private static let maxConnectionAttempts", 1)[0]
-    assert "Self.sseSession.bytes" in subscribe
+    assert "sseSession.bytes" in subscribe
     assert "session.bytes" not in subscribe
 
     bookshelf = (

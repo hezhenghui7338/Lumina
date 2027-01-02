@@ -12,6 +12,7 @@ struct BookRow: View {
     let onReclassify: () -> Void
     let onResegment: () -> Void
     let onExport: () -> Void
+    let onMoveToTrash: () -> Void
     let onDelete: () -> Void
     var onRestore: (() -> Void)? = nil
     var onRate: ((Int) -> Void)? = nil
@@ -96,6 +97,7 @@ struct BookRow: View {
                 onReclassify: onReclassify,
                 onResegment: onResegment,
                 onExport: onExport,
+                onMoveToTrash: onMoveToTrash,
                 onDelete: onDelete,
                 onRestore: onRestore,
                 onStartSummarize: onStartSummarize,
@@ -112,10 +114,19 @@ struct BookRow: View {
                         .font(.caption)
                         .foregroundStyle(LuminaTheme.accent)
                 }
-                Text(book.title)
-                    .font(.headline)
-                    .foregroundStyle(LuminaTheme.textPrimary)
-                    .lineLimit(2)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(book.primaryTitle)
+                        .font(.headline)
+                        .foregroundStyle(LuminaTheme.textPrimary)
+                        .lineLimit(2)
+                    if let original = book.secondaryTitle {
+                        Text(original)
+                            .font(.caption)
+                            .foregroundStyle(LuminaTheme.textSecondary)
+                            .lineLimit(2)
+                    }
+                }
+                .help(book.fullTitles)
             }
             if book.summarize_state == "running" || book.summarize_active != nil {
                 TimelineView(.periodic(from: .now, by: 1)) { context in
@@ -200,6 +211,7 @@ func bookLibraryContextMenu(
     onReclassify: @escaping () -> Void,
     onResegment: @escaping () -> Void,
     onExport: @escaping () -> Void,
+    onMoveToTrash: @escaping () -> Void,
     onDelete: @escaping () -> Void,
     onRestore: (() -> Void)? = nil,
     onStartSummarize: ((SummaryTier) -> Void)? = nil,
@@ -207,13 +219,9 @@ func bookLibraryContextMenu(
 ) -> some View {
     if book.isTrashed {
         if let onRestore { Button("恢复到书架", action: onRestore) }
-        Button("导出 Markdown 摘要…", action: onExport)
-            .disabled(!LibraryBookContextMenuPolicy.isEnabled(.exportMarkdown, for: book))
-        Divider()
-        Button("彻底删除…", role: .destructive, action: onDelete)
     } else {
         Button(book.isFavorite ? "取消收藏" : "收藏", action: onToggleFavorite)
-        Button("重命名", action: onRename)
+        Button("编辑书名…", action: onRename)
         Button("重新分类", action: onReclassify)
             .disabled(!LibraryBookContextMenuPolicy.isEnabled(.reclassify, for: book))
         if book.canStartSummarize, let onStartSummarize {
@@ -225,11 +233,14 @@ func bookLibraryContextMenu(
         }
         Button("整书重新分段", action: onResegment)
             .disabled(!LibraryBookContextMenuPolicy.isEnabled(.resegment, for: book))
-        Button("导出 Markdown 摘要…", action: onExport)
-            .disabled(!LibraryBookContextMenuPolicy.isEnabled(.exportMarkdown, for: book))
-        Divider()
-        Button("移入垃圾桶", role: .destructive, action: onDelete)
     }
+    Button("导出 Markdown 摘要…", action: onExport)
+        .disabled(!LibraryBookContextMenuPolicy.isEnabled(.exportMarkdown, for: book))
+    Divider()
+    if LibraryBookContextMenuPolicy.isEnabled(.moveToTrash, for: book) {
+        Button("移入垃圾桶", role: .destructive, action: onMoveToTrash)
+    }
+    Button("彻底删除…", role: .destructive, action: onDelete)
 }
 
 struct BookSummaryStateBadge: View {

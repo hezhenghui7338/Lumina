@@ -34,6 +34,23 @@ final class CoreClientDecodingTests: XCTestCase {
         let resp = try JSONDecoder().decode(BooksListResponse.self, from: data)
         XCTAssertEqual(resp.books.count, 1)
         XCTAssertTrue(resp.books[0].isFavorite)
+        XCTAssertEqual(resp.books[0].primaryTitle, resp.books[0].title)
+        XCTAssertNil(resp.books[0].secondaryTitle)
+    }
+
+    func testBookSummary_decodesBilingualTitlesAndSource() throws {
+        let payload = """
+        {
+          "id": "b1", "title": "Pride and Prejudice", "status": "unread",
+          "original_title": "Pride and Prejudice", "chinese_title": "傲慢与偏见",
+          "chinese_title_source": "catalog", "chinese_title_url": "https://openlibrary.org/books/OL456M"
+        }
+        """
+        let book = try JSONDecoder().decode(BookSummary.self, from: Data(payload.utf8))
+        XCTAssertEqual(book.primaryTitle, "傲慢与偏见")
+        XCTAssertEqual(book.secondaryTitle, "Pride and Prejudice")
+        XCTAssertEqual(book.chinese_title_source, "catalog")
+        XCTAssertEqual(book.chinese_title_url?.host, "openlibrary.org")
     }
 
     func testBookSummary_summaryProgressLabel() throws {

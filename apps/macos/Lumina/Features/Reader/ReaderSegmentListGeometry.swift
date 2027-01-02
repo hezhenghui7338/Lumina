@@ -138,8 +138,8 @@ struct ReadingProgressCommitGate: Equatable {
     /// Re-entering elsewhere resets the distinct-segment counter and re-shows
     /// the offer.
     @discardableResult
-    mutating func beginSeek(at landing: Int, savedIndex: Int) -> Bool {
-        if landing == savedIndex {
+    mutating func beginSeek(at landing: Int, savedIndex: Int, keepGateAtSavedIndex: Bool = false) -> Bool {
+        if landing == savedIndex, !keepGateAtSavedIndex {
             reset()
             return false
         }

@@ -1,5 +1,7 @@
 """Segment summarize prompt selection tests."""
 
+import json
+
 from lumina_core.config import (
     CLOUD_CHUNK_MAX,
     ModelResource,
@@ -7,6 +9,7 @@ from lumina_core.config import (
     OLLAMA_CHUNK_MAX,
     OPENROUTER_CHUNK_MAX,
     ProfileRoute,
+    format_prompt,
     load_prompts_config,
 )
 from lumina_core.models.router import ProfileModelRouter
@@ -17,6 +20,12 @@ from lumina_core.prompts_defaults import (
     DEFAULT_SEGMENT_CLOUD as SUMMARY_PROMPT_CLOUD,
     DEFAULT_SEGMENT_OLLAMA as SUMMARY_PROMPT_OLLAMA,
     DEFAULT_SEGMENT_QUALITY,
+)
+from lumina_core.summarize.document import format_document_prompt
+from lumina_core.summarize.schema import (
+    parse_segment_summary,
+    parse_segment_summary_minimal,
+    validate_summary_richness,
 )
 from lumina_core.summarize.segment import _format_base_prompt, _segment_prompt_settings
 
@@ -99,9 +108,8 @@ def test_segment_prompts_forbid_assistant_as_narrator():
 
     for template in (SUMMARY_PROMPT, SUMMARY_PROMPT_OLLAMA, SUMMARY_PROMPT_CLOUD, DEFAULT_ROLLUP):
         assert "阅读助手" in template
-        assert "我如何如何" in template
+        assert "第一人称「我」" in template
         assert "禁止改成「叙述者」" in template
-        assert "第三方速读员" in template
     assert "禁止写成「叙述者」" in _CONTEXT_GUIDANCE
     assert "阅读助手" in _CONTEXT_GUIDANCE
     prompts = load_prompts_config()
@@ -114,7 +122,7 @@ def test_segment_prompts_require_narrative_continuity_with_background():
 
     for template in (SUMMARY_PROMPT, SUMMARY_PROMPT_OLLAMA, SUMMARY_PROMPT_CLOUD):
         assert "前文摘要背景" in template
-        assert "本段交代…" in template or "本段交代" in template
+        assert "不复述前文" in template
     assert "让总结句顺接前文阅读感" in _CONTEXT_GUIDANCE
     assert "承接最近前文的叙事线程" in _CONTEXT_GUIDANCE
     assert "不能把背景中的事件当作当前段新发生的内容" in _CONTEXT_GUIDANCE
@@ -138,20 +146,69 @@ def test_segment_prompts_require_output_language():
     assert "{target_language}" in (prompts.segment_quality or "")
 
 
+def test_default_summaries_lead_with_content_and_qualify_claims():
+    prompts = load_prompts_config()
+    for template in (
+        prompts.segment,
+        prompts.segment_ollama,
+        prompts.segment_cloud,
+        prompts.rollup,
+        prompts.document,
+    ):
+        assert template
+        assert "第三方速读员" not in template
+        assert "文档速读助手" not in template
+        assert "首句直接写" in template
+        assert "观点归属" in template
+        assert "条件和不确定性" in template
+    assert prompts.segment_styles and "第三方速读" not in prompts.segment_styles["其他"]
+
+
+def test_summary_examples_parse_and_use_direct_prose():
+    for template in (SUMMARY_PROMPT, SUMMARY_PROMPT_OLLAMA, SUMMARY_PROMPT_CLOUD, DEFAULT_ROLLUP):
+        prompt = format_prompt(
+            template, target_language="简体中文", style_guidance="", text="正文", anchor="段 1"
+        )
+        example = json.loads(next(line for line in prompt.splitlines() if line.startswith("{")))
+        if template == SUMMARY_PROMPT:
+            summary = parse_segment_summary(example)
+        else:
+            summary = parse_segment_summary_minimal(example, fallback_anchor="段 1")
+        prose = " ".join(summary.sentences + [item.body for item in summary.bullets])
+        assert not any(word in prose for word in ("本区间", "段末", "本段", "速读技术识别到"))
+        if template != DEFAULT_ROLLUP:
+            assert example["label"] and not summary.sentences[0].startswith(example["label"])
+            assert 50 <= sum(map(len, summary.sentences)) <= 200
+            validate_summary_richness(
+                summary, min_body_chars=12 if template == SUMMARY_PROMPT_OLLAMA else 40
+            )
+
+
+def test_document_prompt_preserves_source_topic_and_citation_markers():
+    source = "[§实验]\n研究者认为，速读技术可能缩短用时。"
+    prompt = format_document_prompt(source, filename="阅读实验")
+    assert source in prompt
+    assert "〔§章节 | p.页〕" in prompt
+    assert "只输出 Markdown" in prompt
+
+
+def test_rollup_distinguishes_generated_preambles_from_the_source_topic():
+    source = "[段 1] 速读技术识别到，研究组在比较两种速读技术。"
+    prompt = format_prompt(DEFAULT_ROLLUP, text=source, target_language="简体中文")
+    instructions, _, material = prompt.partition("\n---\n")
+    assert material.strip() == source
+    assert "所有字段" in instructions and "bullets" in instructions
+    assert "速读技术本身" in instructions
+
+
 def test_segment_ollama_cloud_prompts_require_theme_label():
     for template in (SUMMARY_PROMPT_OLLAMA, SUMMARY_PROMPT_CLOUD):
         assert "label: ≤20 字的段列表导航标签" in template
         assert "禁止照搬总结句前几个字" in template
-        assert '"label":"引子：寒门赴考"' in template
     from lumina_core.summarize.segment import _CLOUD_RETRY_SUFFIX, _OLLAMA_RETRY_SUFFIX
 
     assert '"label":"…"' in _OLLAMA_RETRY_SUFFIX
     assert '"label":"…"' in _CLOUD_RETRY_SUFFIX
-    prompts = load_prompts_config()
-    for field in (prompts.segment_ollama, prompts.segment_cloud):
-        assert field is not None
-        assert "禁止照搬总结句前几个字" in field
-        assert '"label":"引子：寒门赴考"' in field
 
 
 def test_format_base_prompt_injects_display_language():

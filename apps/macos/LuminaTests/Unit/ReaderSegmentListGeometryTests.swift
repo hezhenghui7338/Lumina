@@ -1,6 +1,179 @@
+import AppKit
 import CoreGraphics
 import XCTest
 @testable import Lumina
+
+final class ReadingContinuityTests: XCTestCase {
+    func testResumePrefersConfirmedBookOverRecentAccess() {
+        let primary = book("A", index: 3, opened: "2026-12-10T00:00:00Z")
+        let recent = book("B", index: 1, opened: "2026-12-12T00:00:00Z")
+
+        XCTAssertEqual(ReadingContinuity.resumeBook(in: [recent, primary], preferredID: "A")?.id, "A")
+        XCTAssertEqual(ReadingContinuity.resumeLabel(for: primary), "第 4 段")
+    }
+
+    func testResumeFallsBackToValidLegacyProgressIncludingIntro() {
+        let intro = book("intro", index: -1, opened: "2026-12-10T00:00:00Z")
+        let unavailable = [
+            book("unopened", opened: nil),
+            book("complete", index: 4),
+            book("pending", status: "processing"),
+            book("failed", status: "error"),
+            book("trashed", trashed: true),
+        ]
+
+        XCTAssertNil(ReadingContinuity.resumeBook(in: unavailable, preferredID: "trashed"))
+        XCTAssertEqual(ReadingContinuity.resumeBook(in: unavailable + [intro], preferredID: "trashed")?.id, "intro")
+        XCTAssertEqual(ReadingContinuity.resumeLabel(for: intro), "AI 导读")
+    }
+
+    func testAnExcursionKeepsItsFirstPlaceUntilItEnds() {
+        let departure = place()
+        let other = place(bookID: "B")
+        var excursion = ReadingExcursion()
+
+        excursion.begin(at: departure)
+        excursion.begin(at: other)
+        XCTAssertEqual(excursion.origin, departure)
+        XCTAssertEqual(excursion.origin?.mode, .original)
+        XCTAssertEqual(excursion.origin?.offset, 410)
+        XCTAssertEqual(excursion.finish(), departure)
+        XCTAssertNil(excursion.finish())
+        excursion.begin(at: other)
+        XCTAssertEqual(excursion.origin, other)
+    }
+
+    func testReturnFindsOriginalSegmentByIdentityAndClampsOffset() {
+        let departure = place()
+        XCTAssertEqual(departure.targetIndex(in: [segment("saved", index: 4)]), 4)
+        XCTAssertNil(departure.targetIndex(in: [segment("replacement", index: 2)]))
+        XCTAssertEqual(ReadingContinuity.clampedOffset(410, rowHeight: 315), 314)
+        XCTAssertEqual(ReadingContinuity.clampedOffset(410, rowHeight: 901), 410)
+        XCTAssertEqual(ReadingContinuity.clampedOffset(-8, rowHeight: 901), 0)
+    }
+
+    @MainActor
+    func testReturnRestoresOffsetInAnAppKitScrollView() {
+        let visibleFrame = NSRect(x: 0, y: 0, width: 500, height: 350)
+        let window = NSWindow(contentRect: visibleFrame, styleMask: .borderless, backing: .buffered, defer: false)
+        let scroll = NSScrollView(frame: visibleFrame)
+        let document = FlippedDocument(frame: NSRect(x: 0, y: 0, width: 500, height: 1800))
+        let segment = NSView(frame: NSRect(x: 0, y: 500, width: 500, height: 800))
+        document.addSubview(segment)
+        scroll.documentView = document
+        window.contentView = scroll
+
+        let viewport = ReadingViewport()
+        viewport.register(segment, index: 3, insideSource: false)
+        viewport.restore(410, at: 3)
+
+        XCTAssertEqual(viewport.offset(for: 3), 410)
+        XCTAssertEqual(scroll.contentView.bounds.minY, 910, accuracy: 0.5)
+    }
+
+    func testLookupAtSavedSegmentStillRequiresReadingBeyondTheLanding() {
+        var gate = ReadingProgressCommitGate()
+        XCTAssertTrue(gate.beginSeek(at: 4, savedIndex: 4, keepGateAtSavedIndex: true))
+        XCTAssertFalse(gate.shouldCommit(pinned: 4))
+        XCTAssertFalse(gate.shouldCommit(pinned: 5))
+        XCTAssertFalse(gate.shouldCommit(pinned: 6))
+        XCTAssertTrue(gate.shouldCommit(pinned: 7))
+    }
+
+    @MainActor
+    func testCrossBookLookupLoadsTheLandingWithoutOpeningOrSavingTheBook() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [LookupURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        let core = CoreClient(baseURL: try XCTUnwrap(URL(string: "http://127.0.0.1:9")),
+                              session: session, longSession: session, sseSession: session)
+        let bookID = "lookup-\(UUID().uuidString)"
+        let reader = ReaderViewModel()
+        defer {
+            reader.cancelAllTasks()
+            ReadingProgressStore.shared.forget(bookId: bookID)
+        }
+
+        await reader.load(bookId: bookID, core: core, initialSegmentIndex: 2, opensForLookup: true)
+        XCTAssertNil(reader.loadError)
+        XCTAssertEqual(reader.selectedIdx, 2)
+        XCTAssertEqual(reader.savedReadingIndex, 0)
+        for _ in 0..<40 where !reader.progressPhase.recordsProgress {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertTrue(reader.progressPhase.recordsProgress)
+        reader.noteTopSegment(2)
+        await reader.flushProgressSave()
+        XCTAssertNil(ReadingProgressStore.shared.position(for: bookID))
+    }
+
+    private final class LookupURLProtocol: URLProtocol {
+        override class func canInit(with request: URLRequest) -> Bool { true }
+        override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+        override func startLoading() {
+            guard let url = request.url else { return }
+            let bookID = url.pathComponents.dropFirst(2).first ?? ""
+            let body: String
+            let status: Int
+            switch (request.httpMethod, url.path) {
+            case ("GET", "/settings"):
+                body = #"{"target_language":"zh-CN"}"#
+                status = 200
+            case ("GET", "/books/\(bookID)"):
+                body = #"{"id":"\#(bookID)","title":"查证书","status":"unread","segment_count":3,"current_segment_index":0}"#
+                status = 200
+            case ("GET", "/books/\(bookID)/intro"):
+                body = #"{"status":"skipped"}"#
+                status = 200
+            case ("GET", "/books/\(bookID)/segments"):
+                body = #"{"segments":[{"id":"start","idx":0,"summary_status":"pending"},{"id":"middle","idx":1,"summary_status":"pending"},{"id":"target","idx":2,"summary_status":"pending"}],"total":3}"#
+                status = 200
+            case ("GET", "/books/\(bookID)/events"):
+                body = ""
+                status = 200
+            default:
+                XCTFail("Temporary lookup sent an unexpected request: \(request.httpMethod ?? "") \(url.path)")
+                body = "{}"
+                status = 418
+            }
+            let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil,
+                                           headerFields: ["Content-Type": "application/json"])!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data(body.utf8))
+            client?.urlProtocolDidFinishLoading(self)
+        }
+
+        override func stopLoading() {}
+    }
+
+    private final class FlippedDocument: NSView {
+        override var isFlipped: Bool { true }
+    }
+
+    private func book(
+        _ id: String,
+        index: Int = 1,
+        status: String = "ready",
+        opened: String? = "2026-12-12T00:00:00Z",
+        trashed: Bool = false
+    ) -> BookSummary {
+        BookSummary(
+            id: id, title: id, status: status, segment_count: 5,
+            last_opened_at: opened, current_segment_index: index,
+            trashed_at: trashed ? "2026-12-12T00:00:00Z" : nil
+        )
+    }
+
+    private func place(bookID: String = "A") -> ReadingPlace {
+        ReadingPlace(bookID: bookID, index: 2, segmentID: "saved", offset: 410,
+                     mode: .original, sourceExpanded: false, summaryExpanded: true)
+    }
+
+    private func segment(_ id: String, index: Int) -> SegmentRow {
+        SegmentRow(id: id, idx: index, summary_status: "pending", raw_text: nil)
+    }
+}
 
 final class ReaderCoverPagePolicyTests: XCTestCase {
     func testToggle_opensSegmentsWithoutAnInlineColumn() {

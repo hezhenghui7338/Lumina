@@ -568,6 +568,25 @@ final class LibraryViewModelMergeTests: XCTestCase {
         XCTAssertEqual(viewModel.displayedBooks.map(\.id), ["b"])
     }
 
+    func testTitleQueryMatchesChineseAndOriginalTitles() {
+        let viewModel = LibraryViewModel()
+        let bilingual = BookSummary(
+            id: "bilingual",
+            title: "Pride and Prejudice",
+            status: "unread",
+            segment_count: 1,
+            original_title: "Pride and Prejudice",
+            chinese_title: "傲慢与偏见"
+        )
+        viewModel.books = [bilingual, book(id: "other", title: "史记")]
+
+        for query in ["pReJuDiCe", "傲慢"] {
+            viewModel.titleQuery = query
+            XCTAssertEqual(viewModel.displayedBooks.map(\.id), [bilingual.id])
+        }
+        XCTAssertEqual(bilingual.fullTitles, "傲慢与偏见\nPride and Prejudice")
+    }
+
     func testFromLegacyCollectionRestoresUnreadReadingAndCategory() {
         XCTAssertEqual(LibraryFacetQuery.fromLegacyCollection("unread").reading, .unread)
         XCTAssertEqual(LibraryFacetQuery.fromLegacyCollection("reading").reading, .reading)
@@ -980,6 +999,31 @@ final class LibraryViewModelMergeTests: XCTestCase {
         XCTAssertTrue(model.trashBooks.isEmpty)
         XCTAssertEqual(model.books.map(\.id), ["a"])
         XCTAssertFalse(model.books[0].isTrashed)
+    }
+
+    func testPermanentDeleteUsesTrashGuardOnlyForTrashedBooks() async throws {
+        let model = LibraryViewModel()
+        model.books = [book(id: "active", title: "Active")]
+        model.trashBooks = [BookSummary(id: "trashed", title: "Trashed", status: "reading",
+                                        segment_count: 10, trashed_at: "2026-11-14T00:00:00Z")]
+        TrashTestURLProtocol.respond = { request in
+            switch (request.httpMethod, request.url?.path, request.url?.query) {
+            case ("DELETE", "/books/active", "only_trashed=false"),
+                 ("DELETE", "/books/trashed", "only_trashed=true"):
+                return (200, #"{"status":"deleted"}"#, 0)
+            default:
+                return (500, #"{"detail":"Unexpected request"}"#, 0)
+            }
+        }
+        defer { TrashTestURLProtocol.respond = nil }
+        let core = trashTestClient()
+
+        try await model.performBookLifecycle(ids: ["active"], using: core, action: .delete(onlyTrashed: false))
+        XCTAssertTrue(model.books.isEmpty)
+        XCTAssertEqual(model.trashBooks.map(\.id), ["trashed"])
+
+        try await model.performBookLifecycle(ids: ["trashed"], using: core, action: .delete(onlyTrashed: true))
+        XCTAssertTrue(model.trashBooks.isEmpty)
     }
 
     func testOldRefreshCannotPutATrashedBookBackOnTheShelf() async throws {

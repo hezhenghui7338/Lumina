@@ -98,6 +98,10 @@ async def lifespan(app: FastAPI):
         except asyncio.CancelledError:
             pass
     await state.job_queue.shutdown()
+    title_tasks = list(state.title_translation_tasks.values())
+    for task in title_tasks:
+        task.cancel()
+    await asyncio.gather(*title_tasks, return_exceptions=True)
     await state.router.aclose()
 
 

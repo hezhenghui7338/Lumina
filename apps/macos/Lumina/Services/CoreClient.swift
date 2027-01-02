@@ -3,6 +3,12 @@ import Foundation
 struct BookSummary: Codable, Identifiable, Hashable {
     let id: String
     let title: String
+    var original_title: String?
+    var chinese_title: String?
+    var chinese_title_source: String?
+    var chinese_title_url: URL?
+    var can_translate_title: Bool?
+    var title_translation_status: String?
     let status: String
     let segment_count: Int?
     var is_favorite: Bool?
@@ -37,8 +43,19 @@ struct BookSummary: Codable, Identifiable, Hashable {
     /// Local overlay only — not decoded from the API.
     var readingPercent: Double? = nil
 
+    var primaryTitle: String { chinese_title ?? title }
+    var secondaryTitle: String? {
+        guard let original_title, original_title != primaryTitle else { return nil }
+        return original_title
+    }
+    var fullTitles: String {
+        [primaryTitle, secondaryTitle].compactMap { $0 }.joined(separator: "\n")
+    }
+
     enum CodingKeys: String, CodingKey {
         case id, title, status, segment_count, is_favorite, category, tags
+        case original_title, chinese_title, chinese_title_source, chinese_title_url
+        case can_translate_title, title_translation_status
         case last_opened_at, current_segment_index, author, created_at
         case total_char_count, chunk_target_chars, suggested_chunk_target, text_style
         case summary_ready_count, summary_total_count, chunker_version
@@ -77,10 +94,14 @@ struct BookSummary: Codable, Identifiable, Hashable {
         rating: Int? = nil,
         has_cover: Bool? = nil,
         readingPercent: Double? = nil,
-        trashed_at: String? = nil
+        trashed_at: String? = nil,
+        original_title: String? = nil,
+        chinese_title: String? = nil
     ) {
         self.id = id
         self.title = title
+        self.original_title = original_title
+        self.chinese_title = chinese_title
         self.status = status
         self.segment_count = segment_count
         self.is_favorite = is_favorite
@@ -115,6 +136,12 @@ struct BookSummary: Codable, Identifiable, Hashable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(String.self, forKey: .id)
         title = try c.decode(String.self, forKey: .title)
+        original_title = try c.decodeIfPresent(String.self, forKey: .original_title)
+        chinese_title = try c.decodeIfPresent(String.self, forKey: .chinese_title)
+        chinese_title_source = try c.decodeIfPresent(String.self, forKey: .chinese_title_source)
+        chinese_title_url = try c.decodeIfPresent(URL.self, forKey: .chinese_title_url)
+        can_translate_title = try c.decodeIfPresent(Bool.self, forKey: .can_translate_title)
+        title_translation_status = try c.decodeIfPresent(String.self, forKey: .title_translation_status)
         status = try c.decode(String.self, forKey: .status)
         segment_count = try c.decodeIfPresent(Int.self, forKey: .segment_count)
         if let bool = try? c.decode(Bool.self, forKey: .is_favorite) {
@@ -1297,6 +1324,7 @@ struct SearchHit: Codable, Identifiable, Hashable {
     let note_id: String?
     let kind: String
     let title: String
+    var original_title: String? = nil
     let snippet: String?
     let segment_index: Int?
 }
@@ -1398,14 +1426,16 @@ struct NewsBrief: Codable {
 final class CoreClient: ObservableObject {
     let baseURL: URL
     private let session: URLSession
-    private static let longSession: URLSession = {
+    private let longSession: URLSession
+    private let sseSession: URLSession
+    private static let defaultLongSession: URLSession = {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 300
         config.timeoutIntervalForResource = 600
         return URLSession(configuration: config)
     }()
     /// Ingest SSE must not share HTTP/1.1 slots with fetchBook / openBook.
-    private static let sseSession: URLSession = {
+    private static let defaultSSESession: URLSession = {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 86400
         config.timeoutIntervalForResource = 86400
@@ -1414,9 +1444,16 @@ final class CoreClient: ObservableObject {
         return URLSession(configuration: config)
     }()
 
-    init(baseURL: URL, session: URLSession = .shared) {
+    init(
+        baseURL: URL,
+        session: URLSession = .shared,
+        longSession: URLSession? = nil,
+        sseSession: URLSession? = nil
+    ) {
         self.baseURL = baseURL
         self.session = session
+        self.longSession = longSession ?? Self.defaultLongSession
+        self.sseSession = sseSession ?? Self.defaultSSESession
     }
 
     func listBooks(
@@ -1481,20 +1518,32 @@ final class CoreClient: ObservableObject {
         id: String,
         isFavorite: Bool? = nil,
         category: String? = nil,
-        title: String? = nil
+        title: String? = nil,
+        originalTitle: String? = nil,
+        chineseTitle: String? = nil
     ) async throws -> BookSummary {
         struct Body: Codable {
             let is_favorite: Bool?
             let category: String?
             let title: String?
+            let original_title: String?
+            let chinese_title: String?
         }
         let body = try JSONEncoder().encode(Body(
             is_favorite: isFavorite,
             category: category,
-            title: title
+            title: title,
+            original_title: originalTitle,
+            chinese_title: chineseTitle
         ))
         let data = try await patch(path: "/books/\(id)", body: body)
         return try await Self.decode(BookSummary.self, from: data)
+    }
+
+    func fillChineseTitles() async throws -> Int {
+        struct Response: Decodable { let queued: Int }
+        let data = try await post(path: "/books/chinese-titles", body: Data("{}".utf8))
+        return try await Self.decode(Response.self, from: data).queued
     }
 
     func updateBookRating(id: String, rating: Int?) async throws -> BookSummary {
@@ -1517,9 +1566,9 @@ final class CoreClient: ObservableObject {
         return try await Self.decode(BookSummary.self, from: data)
     }
 
-    func deleteBook(id: String) async throws {
+    func deleteBook(id: String, onlyTrashed: Bool = true) async throws {
         _ = try await delete(path: "/books/\(id)", queryItems: [
-            URLQueryItem(name: "only_trashed", value: "true"),
+            URLQueryItem(name: "only_trashed", value: String(onlyTrashed)),
         ])
     }
 
@@ -2275,7 +2324,7 @@ final class CoreClient: ObservableObject {
             var request = URLRequest(url: url(path: "/books/\(bookId)/events"))
             request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
             do {
-                let (bytes, _) = try await Self.sseSession.bytes(for: request)
+                let (bytes, _) = try await sseSession.bytes(for: request)
                 for try await line in bytes.lines {
                     try Task.checkCancellation()
                     if line.hasPrefix("data: ") {
@@ -2324,7 +2373,7 @@ final class CoreClient: ObservableObject {
 
     /// Long-running GET (segment list for large books): extended timeout, no retry storm.
     private func getLongRunning(path: String, queryItems: [URLQueryItem]? = nil) async throws -> Data {
-        let (data, resp) = try await Self.longSession.data(from: url(path: path, queryItems: queryItems))
+        let (data, resp) = try await longSession.data(from: url(path: path, queryItems: queryItems))
         try validate(resp: resp, data: data)
         return data
     }
@@ -2359,7 +2408,7 @@ final class CoreClient: ObservableObject {
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = body
-        let (data, resp) = try await Self.longSession.data(for: request)
+        let (data, resp) = try await longSession.data(for: request)
         try validate(resp: resp, data: data)
         return data
     }

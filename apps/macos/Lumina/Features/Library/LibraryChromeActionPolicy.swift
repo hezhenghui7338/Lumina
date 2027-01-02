@@ -60,26 +60,34 @@ enum LibraryBookContextAction: String, CaseIterable, Hashable {
     case stopSummarize
     case resegment
     case exportMarkdown
+    case moveToTrash
+    case restore
     case delete
 }
 
 enum LibraryBookContextMenuPolicy {
     static func actions(for book: BookSummary) -> [LibraryBookContextAction] {
+        if book.isTrashed { return [.restore, .exportMarkdown, .delete] }
         var items: [LibraryBookContextAction] = [.favorite, .rename, .reclassify]
         if book.canStartSummarize { items.append(.startSummarize) }
         if book.canStopSummarize { items.append(.stopSummarize) }
         items.append(.resegment)
         items.append(.exportMarkdown)
+        items.append(.moveToTrash)
         items.append(.delete)
         return items
     }
 
     static func isEnabled(_ action: LibraryBookContextAction, for book: BookSummary) -> Bool {
         switch action {
-        case .favorite, .rename, .delete:
+        case .favorite, .rename, .moveToTrash:
+            return !book.isTrashed
+        case .restore:
+            return book.isTrashed
+        case .delete:
             return true
         case .reclassify:
-            return !book.isProcessing
+            return !book.isTrashed && !book.isProcessing
         case .startSummarize:
             return book.canStartSummarize
         case .stopSummarize:
