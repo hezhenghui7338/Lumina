@@ -17,7 +17,7 @@ from lumina_core.config import (
     resolve_chunk_budget,
 )
 from lumina_core.db.connection import detach_db_lock
-from lumina_core.db.repos import BookRepo, SegmentRepo, resolve_ingest_title
+from lumina_core.db.repos import BookRepo, SegmentRepo
 from lumina_core.db.schema import connect_db
 from lumina_core.ingest.loader import author_from_metadata, title_from_path
 from lumina_core.ingest.progress import DocumentLoadCancelled
@@ -157,10 +157,9 @@ def persist_streamed_txt_ingest(
         book_row = books_repo.get(book_id)
         if not book_row:
             return 0, {}, None
-        title = resolve_ingest_title(book_row, title_from_path(src, metadata), ingest_meta)
         repo.complete_ingest(
             book_id,
-            title=title,
+            title=title_from_path(src, metadata),
             author=author_from_metadata(metadata),
             language=language,
             target_language=target_language,

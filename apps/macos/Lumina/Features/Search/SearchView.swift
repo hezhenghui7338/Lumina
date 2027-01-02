@@ -46,7 +46,14 @@ struct SearchView: View {
                                 .background(LuminaTheme.accentMuted)
                                 .clipShape(Capsule())
                         }
-                        if let snippet = hit.snippet {
+                        if let original = hit.original_title, original != hit.title {
+                            Text(original)
+                                .font(.caption)
+                                .foregroundStyle(LuminaTheme.textSecondary)
+                                .lineLimit(2)
+                                .help(original)
+                        }
+                        if hit.kind != "book", let snippet = hit.snippet {
                             Text(snippet)
                                 .font(.caption)
                                 .foregroundStyle(LuminaTheme.textSecondary)
@@ -60,7 +67,8 @@ struct SearchView: View {
         }
         .frame(width: 560, height: 420)
         .background(LuminaTheme.background)
-        .onReceive(NotificationCenter.default.publisher(for: .luminaBookVisibilityChanged)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: .luminaBookVisibilityChanged)
+            .merge(with: NotificationCenter.default.publisher(for: .luminaBookTitlesChanged))) { _ in
             searchRevision += 1
             results = []
             Task { await runSearch() }

@@ -114,10 +114,19 @@ struct BookRow: View {
                         .font(.caption)
                         .foregroundStyle(LuminaTheme.accent)
                 }
-                Text(book.title)
-                    .font(.headline)
-                    .foregroundStyle(LuminaTheme.textPrimary)
-                    .lineLimit(2)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(book.primaryTitle)
+                        .font(.headline)
+                        .foregroundStyle(LuminaTheme.textPrimary)
+                        .lineLimit(2)
+                    if let original = book.secondaryTitle {
+                        Text(original)
+                            .font(.caption)
+                            .foregroundStyle(LuminaTheme.textSecondary)
+                            .lineLimit(2)
+                    }
+                }
+                .help(book.fullTitles)
             }
             if book.summarize_state == "running" || book.summarize_active != nil {
                 TimelineView(.periodic(from: .now, by: 1)) { context in
@@ -212,7 +221,7 @@ func bookLibraryContextMenu(
         if let onRestore { Button("恢复到书架", action: onRestore) }
     } else {
         Button(book.isFavorite ? "取消收藏" : "收藏", action: onToggleFavorite)
-        Button("重命名", action: onRename)
+        Button("编辑书名…", action: onRename)
         Button("重新分类", action: onReclassify)
             .disabled(!LibraryBookContextMenuPolicy.isEnabled(.reclassify, for: book))
         if book.canStartSummarize, let onStartSummarize {

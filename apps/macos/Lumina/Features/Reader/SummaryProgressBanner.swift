@@ -159,12 +159,25 @@ enum ProgressReturnBannerMetrics {
 /// intentional seek. Must not use a modal alert — the user can keep reading.
 struct ProgressReturnBanner: View {
     let savedIndex: Int
+    var originIsOtherBook = false
+    var showsReadingOrigin = false
+    var canStay = true
     var onReturn: () -> Void
     var onStay: () -> Void
 
+    private var positionLabel: String {
+        savedIndex == BookReadingItem.introIndex ? "AI 导读" : "第 \(savedIndex + 1) 段"
+    }
+
+    private var returnPrompt: String {
+        if originIsOtherBook { return "查阅中 · 原书\(positionLabel)" }
+        if showsReadingOrigin { return "查阅中 · \(positionLabel)" }
+        return "是否返回上次进度（\(positionLabel)）？"
+    }
+
     var body: some View {
         HStack(spacing: 12) {
-            Text(savedIndex == BookReadingItem.introIndex ? "是否返回上次进度（AI 导读）？" : "是否返回上次进度（第 \(savedIndex + 1) 段）？")
+            Text(returnPrompt)
                 .font(.caption)
                 .foregroundStyle(LuminaTheme.textPrimary)
                 .lineLimit(1)
@@ -174,10 +187,12 @@ struct ProgressReturnBanner: View {
                 .buttonStyle(.plain)
                 .font(.caption)
                 .foregroundStyle(LuminaTheme.textSecondary)
-            Button("返回", action: onReturn)
+                .disabled(!canStay)
+            Button(showsReadingOrigin ? "返回阅读处" : "返回", action: onReturn)
                 .buttonStyle(.plain)
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(LuminaTheme.accent)
+                .accessibilityIdentifier("return-to-reading-place")
         }
         .padding(.horizontal, 12)
         .frame(maxWidth: .infinity)

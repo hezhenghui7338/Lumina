@@ -235,24 +235,27 @@ class BookRepo:
     def insert(self, **fields: Any) -> dict[str, Any]:
         book_id = fields.get("id") or str(uuid.uuid4())
         now = _now()
+        status = fields.get("status", "unread")
+        default_original_title = None if status == "processing" else fields["title"]
         with db_transaction(self.conn):
             self.conn.execute(
                 """
                 INSERT INTO books (
-                  id, title, author, format, file_path, language, target_language,
+                  id, title, original_title, author, format, file_path, language, target_language,
                   segment_count, status, file_hash, metadata_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     book_id,
                     fields["title"],
+                    fields.get("original_title", default_original_title),
                     fields.get("author"),
                     fields["format"],
                     fields["file_path"],
                     fields.get("language"),
                     fields.get("target_language"),
                     fields.get("segment_count", 0),
-                    fields.get("status", "unread"),
+                    status,
                     fields.get("file_hash"),
                     json.dumps(fields.get("metadata_json") or {}, ensure_ascii=False),
                     now,
@@ -1303,31 +1306,12 @@ class SegmentRepo:
         """
         if not segments:
             raise RuntimeError("分段结果为空")
-        now = _now()
         _insert_segments_batched(self.conn, segments)
-        with db_transaction(self.conn):
-            self.conn.execute(
-                """
-                UPDATE books
-                SET title = ?, author = ?, language = ?, target_language = ?,
-                    segment_count = ?, summary_ready_count = 0, summary_total_count = ?,
-                    status = 'unread', metadata_json = ?,
-                    updated_at = ?
-                WHERE id = ?
-                """,
-                (
-                    title,
-                    author,
-                    language,
-                    target_language,
-                    len(segments),
-                    len(segments),
-                    json.dumps(metadata_json, ensure_ascii=False),
-                    now,
-                    book_id,
-                ),
-            )
-        index_book_original(self.conn, book_id, replace=True)
+        self.complete_ingest(
+            book_id, title=title, author=author, language=language,
+            target_language=target_language, metadata_json=metadata_json,
+            segment_count=len(segments),
+        )
 
     def complete_ingest(
         self,
@@ -1345,16 +1329,23 @@ class SegmentRepo:
             raise RuntimeError("分段结果为空")
         now = _now()
         with db_transaction(self.conn):
+            # Import runs on a separate WAL connection from title editing.
+            self.conn.execute("BEGIN IMMEDIATE")
+            book = BookRepo(self.conn).get(book_id)
+            original = (book or {}).get("original_title") or title
+            display_title = resolve_ingest_title(book, original, metadata_json)
             self.conn.execute(
                 """
                 UPDATE books
-                SET title = ?, author = ?, language = ?, target_language = ?,
+                SET title = ?, original_title = COALESCE(original_title, ?),
+                    author = ?, language = ?, target_language = ?,
                     segment_count = ?, summary_ready_count = 0, summary_total_count = ?,
                     status = 'unread', metadata_json = ?,
                     updated_at = ?
                 WHERE id = ?
                 """,
                 (
+                    display_title,
                     title,
                     author,
                     language,

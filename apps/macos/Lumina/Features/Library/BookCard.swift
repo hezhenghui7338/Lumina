@@ -73,11 +73,20 @@ struct BookCard: View {
                         }
                     }
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(book.title)
-                            .font(.headline)
-                            .foregroundStyle(LuminaTheme.textPrimary)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.leading)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(book.primaryTitle)
+                                .font(.headline)
+                                .foregroundStyle(LuminaTheme.textPrimary)
+                                .lineLimit(2)
+                            if let original = book.secondaryTitle {
+                                Text(original)
+                                    .font(.caption)
+                                    .foregroundStyle(LuminaTheme.textSecondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .multilineTextAlignment(.leading)
+                        .help(book.fullTitles)
                         Text(statusLine)
                             .font(.caption)
                             .foregroundStyle(LuminaTheme.textSecondary)
@@ -179,7 +188,7 @@ struct BookCard: View {
 
     private var coverTypography: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(book.title)
+            Text(book.primaryTitle)
                 .font(.system(size: 17, weight: .semibold, design: .serif))
                 .foregroundStyle(.white.opacity(0.95))
                 .multilineTextAlignment(.leading)

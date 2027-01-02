@@ -33,7 +33,7 @@ struct ContentView: View {
     @StateObject private var tour = OnboardingTourController()
     @State private var tab: AppTab = .library
     @State private var selectedBookId: String?
-    @State private var jumpSegmentIndex: Int?
+    @State private var lookupRequest: ReaderLookupRequest?
     @State private var alertError: String?
     @State private var connectionError: String?
     @State private var showSearch = false
@@ -100,8 +100,7 @@ struct ContentView: View {
         .sheet(isPresented: $showSearch) {
             SearchView(isPresented: $showSearch) { bookId, segmentIndex in
                 tab = .library
-                selectedBookId = bookId
-                jumpSegmentIndex = segmentIndex
+                lookupRequest = ReaderLookupRequest(bookID: bookId, index: segmentIndex)
             }
         }
         .sheet(isPresented: $showUsageGuide) {
@@ -272,7 +271,7 @@ struct ContentView: View {
     private var libraryTab: some View {
         LibraryTabView(
             selectedBookId: $selectedBookId,
-            jumpSegmentIndex: $jumpSegmentIndex,
+            lookupRequest: $lookupRequest,
             onImport: importBook,
             onImportPaths: { enqueueImports(paths: $0) },
             onImportURLs: { showURLImport = true },
@@ -654,7 +653,7 @@ struct ContentView: View {
 
 private struct LibraryTabView: View {
     @Binding var selectedBookId: String?
-    @Binding var jumpSegmentIndex: Int?
+    @Binding var lookupRequest: ReaderLookupRequest?
     var onImport: () -> Void
     var onImportPaths: ([String]) -> Void
     var onImportURLs: () -> Void
@@ -670,6 +669,10 @@ private struct LibraryTabView: View {
     @ObservedObject private var readingProgress = ReadingProgressStore.shared
     @State private var showingAllNotes = false
     @State private var readerOverlayActive = false
+    @State private var excursion = ReadingExcursion()
+    @State private var lookupEntry: ReaderLookupRequest?
+    @State private var returnEntry: ReadingPlace?
+    @State private var returnUnavailable = false
 
     private let collectionWidth: CGFloat = 200
 
@@ -709,8 +712,8 @@ private struct LibraryTabView: View {
             await viewModel.loadCategories(using: core)
             await refreshBooks()
         }
-        .task(id: viewModel.needsSummarizePolling) {
-            await pollSummaryProgress()
+        .task(id: viewModel.needsLibraryPolling) {
+            await pollLibraryProgress()
         }
         .onReceive(NotificationCenter.default.publisher(for: .luminaLibraryRefresh)) { _ in
             Task { await refreshBooks() }
@@ -719,12 +722,20 @@ private struct LibraryTabView: View {
             viewModel.applyLocalProgress { readingProgress.position(for: $0) }
         }
         .onChange(of: selectedBookId) { oldId, newId in
-            if newId != nil {
+            if let newId {
                 showingAllNotes = false
+                if oldId != nil, newId != lookupEntry?.bookID, newId != returnEntry?.bookID {
+                    clearReadingRoute()
+                }
             }
             if oldId != nil, newId == nil {
+                clearReadingRoute()
                 Task { await refreshBooks() }
             }
+        }
+        .onChange(of: lookupRequest, initial: true) { _, request in
+            guard selectedBookId == nil, let request else { return }
+            openLookup(request)
         }
         .onChange(of: tour.step) { _, _ in
             applyTourNavigation()
@@ -738,6 +749,11 @@ private struct LibraryTabView: View {
         .onAppear {
             syncTourLibrary()
             applyTourNavigation()
+        }
+        .alert("无法返回阅读处", isPresented: $returnUnavailable) {
+            Button("好") {}
+        } message: {
+            Text("原来的书目前无法阅读。")
         }
     }
 
@@ -768,22 +784,39 @@ private struct LibraryTabView: View {
             AllNotesView(
                 onSelectNote: { bookId, segmentIndex in
                     showingAllNotes = false
-                    selectedBookId = bookId
-                    jumpSegmentIndex = segmentIndex
+                    openLookup(ReaderLookupRequest(bookID: bookId, index: segmentIndex))
                 },
                 onDismiss: { showingAllNotes = false }
             )
         } else if let id = selectedBookId {
             ReaderView(
                 bookId: id,
-                initialSegmentIndex: jumpSegmentIndex,
+                initialSegmentIndex: lookupEntry?.bookID == id ? lookupEntry?.index : nil,
+                opensForLookup: lookupEntry?.bookID == id,
+                initialReadingPlace: returnEntry?.bookID == id ? returnEntry : nil,
                 readerOverlayActive: $readerOverlayActive,
                 libraryViewModel: viewModel,
                 onReturnToBookshelf: returnToBookshelf,
-                onImport: onImport
+                onImport: onImport,
+                lookupRequest: lookupRequest,
+                readingOrigin: excursion.origin,
+                onBeginLookup: { excursion.begin(at: $0) },
+                onHandleLookup: { request in
+                    if request.bookID == id { lookupRequest = nil }
+                    else { openLookup(request) }
+                },
+                onFinishLookup: { _ = excursion.finish() },
+                onReturnToOtherBook: openReadingPlace,
+                onConsumeEntry: {
+                    if lookupEntry?.bookID == id { lookupEntry = nil }
+                    if returnEntry?.bookID == id { returnEntry = nil }
+                },
+                onUnavailableReturn: {
+                    returnToBookshelf()
+                    returnUnavailable = true
+                }
             )
             .id(id)
-            .onAppear { jumpSegmentIndex = nil }
         } else {
             BookshelfView(
                 viewModel: viewModel,
@@ -808,6 +841,27 @@ private struct LibraryTabView: View {
     private func returnToBookshelf() {
         showingAllNotes = false
         selectedBookId = nil
+        clearReadingRoute()
+    }
+
+    private func clearReadingRoute() {
+        excursion.finish()
+        lookupRequest = nil
+        lookupEntry = nil
+        returnEntry = nil
+    }
+
+    private func openLookup(_ request: ReaderLookupRequest) {
+        lookupRequest = nil
+        returnEntry = nil
+        lookupEntry = request
+        selectedBookId = request.bookID
+    }
+
+    private func openReadingPlace(_ place: ReadingPlace) {
+        lookupEntry = nil
+        returnEntry = place
+        selectedBookId = place.bookID
     }
 
     private func refreshBooks(preserveOrder: Bool = false) async {
@@ -816,11 +870,11 @@ private struct LibraryTabView: View {
         syncTourLibrary()
     }
 
-    private func pollSummaryProgress() async {
+    private func pollLibraryProgress() async {
         while !Task.isCancelled {
-            guard viewModel.needsSummarizePolling else { return }
+            guard viewModel.needsLibraryPolling else { return }
             try? await Task.sleep(nanoseconds: 3_000_000_000)
-            guard !Task.isCancelled, viewModel.needsSummarizePolling else { return }
+            guard !Task.isCancelled, viewModel.needsLibraryPolling else { return }
             await refreshBooks(preserveOrder: true)
         }
     }
@@ -912,5 +966,6 @@ extension Notification.Name {
     static let luminaRevealMainWindow = Notification.Name("luminaRevealMainWindow")
     static let luminaLibraryRefresh = Notification.Name("luminaLibraryRefresh")
     static let luminaBookVisibilityChanged = Notification.Name("luminaBookVisibilityChanged")
+    static let luminaBookTitlesChanged = Notification.Name("luminaBookTitlesChanged")
     static let luminaReadingProgressDidChange = Notification.Name("luminaReadingProgressDidChange")
 }

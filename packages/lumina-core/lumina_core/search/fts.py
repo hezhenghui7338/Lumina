@@ -207,20 +207,47 @@ def search(conn: sqlite3.Connection, query: str, *, limit: int = 30) -> list[dic
     if not q:
         return []
     with db_lock(conn):
-        rows = conn.execute(
+        # Look up live titles directly. The trigram index cannot match two-character
+        # titles, and generated names should be searchable as soon as they are saved.
+        title_rows = conn.execute(
             """
-            SELECT book_id, segment_id, note_id, kind, title, snippet(search_fts, 4, '[', ']', '…', 10) AS snippet
-            FROM search_fts
-            WHERE search_fts MATCH ?
-              AND book_id IN (SELECT id FROM books WHERE trashed_at IS NULL)
-            ORDER BY rank
-            LIMIT ?
+            SELECT id AS book_id, NULL AS segment_id, NULL AS note_id, 'book' AS kind,
+                   COALESCE(chinese_title, title) AS title, original_title, NULL AS snippet
+            FROM books
+            WHERE trashed_at IS NULL AND status NOT IN ('processing', 'error')
+              AND (instr(lower(title), lower(:query))
+                   OR instr(lower(original_title), lower(:query))
+                   OR instr(lower(chinese_title), lower(:query)))
+            ORDER BY (lower(COALESCE(chinese_title, title)) = lower(:query)
+                      OR COALESCE(lower(original_title) = lower(:query), 0)) DESC, title, id
+            LIMIT :limit
             """,
-            (q, limit),
+            {"query": q, "limit": limit},
         ).fetchall()
-        results: list[dict[str, Any]] = []
+        results = [dict(row) for row in title_rows]
+        if len(results) >= limit:
+            return results
+        title_ids = {item["book_id"] for item in results}
+        sql = """
+            SELECT f.book_id, f.segment_id, f.note_id, f.kind,
+                   CASE WHEN f.kind = 'book' THEN COALESCE(b.chinese_title, b.title) ELSE f.title END AS title,
+                   CASE WHEN f.kind = 'book' THEN b.original_title END AS original_title,
+                   snippet(search_fts, 4, '[', ']', '…', 10) AS snippet
+            FROM search_fts AS f JOIN books AS b ON b.id = f.book_id
+            WHERE search_fts MATCH ? AND b.trashed_at IS NULL
+            ORDER BY rank LIMIT ?
+        """
+        try:
+            rows = conn.execute(sql, (q, limit)).fetchall()
+        except sqlite3.OperationalError as exc:
+            if not str(exc).startswith(("fts5:", "no such column:")):
+                raise
+            literal = '"' + q.replace('"', '""') + '"'
+            rows = conn.execute(sql, (literal, limit)).fetchall()
         for row in rows:
             item = dict(row)
+            if item["kind"] == "book" and item["book_id"] in title_ids:
+                continue
             if item["segment_id"]:
                 seg = conn.execute(
                     "SELECT idx FROM segments WHERE id = ?", (item["segment_id"],)
@@ -234,6 +261,8 @@ def search(conn: sqlite3.Connection, query: str, *, limit: int = 30) -> list[dic
                 if note and note["reading_item"] == "intro":
                     item["segment_index"] = -1
             results.append(item)
+            if len(results) >= limit:
+                break
     return results
 
 

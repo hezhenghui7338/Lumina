@@ -174,6 +174,32 @@ def test_legacy_schema_migrates_required_columns(tmp_path):
     conn.close()
 
 
+def test_legacy_title_migration_preserves_custom_names(tmp_path):
+    db_path = tmp_path / "legacy.db"
+    _create_legacy_db(db_path)
+    with sqlite3.connect(db_path) as raw:
+        raw.execute(
+            "UPDATE books SET title = ?, metadata_json = ? WHERE id = ?",
+            ("我的书名", '{"title_user_set":true,"title":"Imported Book"}', BOOK_ID),
+        )
+        for book_id, metadata in [("unknown", '{"title_user_set":true}'), ("ordinary", "broken JSON")]:
+            raw.execute(
+                """INSERT INTO books (id, title, format, file_path, metadata_json, created_at, updated_at)
+                   VALUES (?, 'Existing Title', 'txt', '/tmp/book.txt', ?, '', '')""",
+                (book_id, metadata),
+            )
+
+    conn = init_db(db_path)
+    repo = BookRepo(conn)
+    book = repo.get(BOOK_ID)
+    assert book["title"] == "我的书名"
+    assert book["original_title"] == "Imported Book"
+    assert book["chinese_title"] is None
+    assert repo.get("unknown")["original_title"] is None
+    assert repo.get("ordinary")["original_title"] == "Existing Title"
+    conn.close()
+
+
 def test_legacy_db_library_apis_return_200(legacy_upgraded_client):
     client = legacy_upgraded_client
 

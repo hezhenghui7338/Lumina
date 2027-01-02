@@ -17,9 +17,9 @@ struct BookshelfView: View {
     var onStopSummarize: () -> Void
 
     @State private var bookPendingDelete: BookSummary?
-    @State private var bookPendingRename: BookSummary?
-    @State private var showRenameAlert = false
-    @State private var renameDraft = ""
+    @State private var bookPendingTitleEdit: BookSummary?
+    @State private var showFillTitlesConfirm = false
+    @State private var requestingTitleFill = false
     @State private var actionError: String?
     @State private var isSelectionMode = false
     @State private var checkedBookIds: Set<String> = []
@@ -52,6 +52,12 @@ struct BookshelfView: View {
     var body: some View {
         VStack(spacing: 0) {
             bookshelfControls
+            if canShowResume, let book = ReadingContinuity.resumeBook(
+                in: viewModel.books,
+                preferredID: ReaderPreferences.resumeBookID
+            ) {
+                resumeReadingButton(for: book)
+            }
             if isSelectionMode {
                 selectionToolbar
                 Divider()
@@ -111,7 +117,7 @@ struct BookshelfView: View {
             titleVisibility: .visible
         ) {
             if let book = bookPendingDelete {
-                Button("彻底删除《\(book.title)》", role: .destructive) {
+                Button("彻底删除《\(book.primaryTitle)》", role: .destructive) {
                     Task { await confirmDelete(book) }
                 }
             }
@@ -138,12 +144,16 @@ struct BookshelfView: View {
         } message: {
             Text("将删除本地副本、摘要、笔记和聊天记录，且不可恢复。")
         }
-        .alert("重命名", isPresented: $showRenameAlert) {
-            TextField("书名", text: $renameDraft)
-            Button("保存") {
-                Task { await confirmRename() }
+        .sheet(item: $bookPendingTitleEdit) { book in
+            BookTitleEditor(book: book) { original, chinese in
+                try await viewModel.updateBookTitles(book, originalTitle: original, chineseTitle: chinese, using: core)
             }
+        }
+        .confirmationDialog("补齐中文书名", isPresented: $showFillTitlesConfirm, titleVisibility: .visible) {
+            Button("开始补齐") { Task { await fillChineseTitles() } }
             Button("取消", role: .cancel) {}
+        } message: {
+            Text("将为书库中 \(booksEligibleForTitleFill) 本英文书补齐中文书名。")
         }
         .alert("出错了", isPresented: Binding(
             get: { actionError != nil },
@@ -298,6 +308,12 @@ struct BookshelfView: View {
             }
             .help("跨书搜索（\(ShortcutStore.shared.display(for: .globalSearch))）")
 
+            Button { showFillTitlesConfirm = true } label: {
+                Label("补齐中文书名…", systemImage: "character.bubble")
+            }
+            .help("为书库中缺少中文名的英文书补译书名")
+            .disabled(requestingTitleFill || booksEligibleForTitleFill == 0)
+
             Button(action: onShowAllNotes) {
                 Label("全部笔记", systemImage: "note.text")
             }
@@ -365,6 +381,20 @@ struct BookshelfView: View {
             .pickerStyle(.segmented)
             .frame(maxWidth: 140)
             Spacer()
+            if !viewModel.showsTrash {
+                if viewModel.pendingTitleCount > 0 {
+                    ProgressView().controlSize(.small)
+                        .accessibilityLabel("正在补齐中文书名")
+                    Text("正在补译 \(viewModel.pendingTitleCount) 本")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else if viewModel.failedTitleCount > 0 {
+                    Text("\(viewModel.failedTitleCount) 本补译失败")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .help("可再次选择「补齐中文书名」重试")
+                }
+            }
             Text("\(viewModel.matchedBooks.count) 本")
                 .font(.caption)
                 .foregroundStyle(LuminaTheme.textSecondary)
@@ -615,7 +645,7 @@ struct BookshelfView: View {
                                     onToggleCheck: { toggleCheck(book.id) },
                                     onOpen: { openBook(book) },
                                     onToggleFavorite: { Task { await toggleFavorite(book) } },
-                                    onRename: { presentRename(book) },
+                                    onRename: { bookPendingTitleEdit = book },
                                     onReclassify: { Task { await reclassify(book.id) } },
                                     onResegment: { presentResegment(for: book) },
                                     onExport: { presentExport(for: book) },
@@ -673,7 +703,7 @@ struct BookshelfView: View {
             isChecked: checkedBookIds.contains(book.id),
             onToggleCheck: { toggleCheck(book.id) },
             onToggleFavorite: { Task { await toggleFavorite(book) } },
-            onRename: { presentRename(book) },
+            onRename: { bookPendingTitleEdit = book },
             onReclassify: { Task { await reclassify(book.id) } },
             onResegment: { presentResegment(for: book) },
             onExport: { presentExport(for: book) },
@@ -725,6 +755,45 @@ struct BookshelfView: View {
             onDone: { exitSelectionMode() }
         )
         .disabled(lifecycleBusy)
+    }
+
+    private var canShowResume: Bool {
+        viewModel.query.isDefault && viewModel.titleQuery.isEmpty && !viewModel.showsTrash && !isSelectionMode
+    }
+
+    private func resumeReadingButton(for book: BookSummary) -> some View {
+        Button {
+            openBook(book)
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "book")
+                    .foregroundStyle(LuminaTheme.accent)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("继续阅读")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    Text(book.primaryTitle)
+                        .font(.headline)
+                        .lineLimit(1)
+                        .help(book.fullTitles)
+                }
+                Spacer(minLength: 12)
+                Text(ReadingContinuity.resumeLabel(for: book))
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Image(systemName: "chevron.right")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(LuminaTheme.accentMuted.opacity(0.35), in: RoundedRectangle(cornerRadius: 9))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("continue-reading")
+        .padding(.horizontal, 16)
+        .padding(.bottom, 10)
     }
 
     private func openBook(_ book: BookSummary) {
@@ -916,18 +985,17 @@ struct BookshelfView: View {
         await performLifecycle([book.id], action: .delete(onlyTrashed: book.isTrashed))
     }
 
-    private func presentRename(_ book: BookSummary) {
-        bookPendingRename = book
-        renameDraft = book.title
-        showRenameAlert = true
+    private var booksEligibleForTitleFill: Int {
+        viewModel.books.filter { $0.can_translate_title == true && $0.title_translation_status != "pending" }.count
     }
 
-    private func confirmRename() async {
-        guard let book = bookPendingRename else { return }
-        let title = renameDraft
-        bookPendingRename = nil
+    private func fillChineseTitles() async {
+        guard !requestingTitleFill else { return }
+        requestingTitleFill = true
+        defer { requestingTitleFill = false }
         do {
-            try await viewModel.renameBook(book, title: title, using: core)
+            _ = try await core.fillChineseTitles()
+            try await viewModel.refresh(using: core, preserveOrder: true)
         } catch {
             actionError = ConnectionError.userMessage(for: error)
         }
@@ -1006,6 +1074,82 @@ struct BookshelfView: View {
             }
         }
         return true
+    }
+}
+
+private struct BookTitleEditor: View {
+    let book: BookSummary
+    let onSave: (String?, String?) async throws -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var originalDraft: String
+    @State private var chineseDraft: String
+    @State private var saving = false
+    @State private var errorMessage: String?
+
+    init(book: BookSummary, onSave: @escaping (String?, String?) async throws -> Void) {
+        self.book = book
+        self.onSave = onSave
+        _originalDraft = State(initialValue: book.original_title ?? "")
+        _chineseDraft = State(initialValue: book.chinese_title ?? "")
+    }
+
+    private var originalTitle: String? { BookDisplayTitle.normalized(originalDraft) }
+    private var chineseTitle: String? { BookDisplayTitle.normalized(chineseDraft) }
+    private var hasChanges: Bool { originalTitle != book.original_title || chineseTitle != book.chinese_title }
+    private var canSave: Bool {
+        hasChanges && !saving && (book.original_title == nil || originalTitle != nil)
+            && originalDraft.unicodeScalars.count <= 500 && chineseDraft.unicodeScalars.count <= 500
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("编辑书名").font(.headline)
+            if book.original_title == nil, book.chinese_title == nil {
+                LabeledContent("当前书名", value: book.title)
+                    .font(.callout)
+            }
+            TextField("中文书名", text: $chineseDraft, prompt: Text("可留空"))
+            if chineseTitle == book.chinese_title, book.chinese_title != nil {
+                if book.chinese_title_source == "ai" {
+                    Text("AI 译名").font(.caption).foregroundStyle(.secondary)
+                } else if let url = book.chinese_title_url {
+                    Link("出版译名 · Open Library", destination: url).font(.caption)
+                }
+            }
+            TextField("原书名", text: $originalDraft, prompt: Text("输入封面或原文件上的书名"))
+            if let errorMessage {
+                Text(errorMessage).font(.callout).foregroundStyle(.red)
+            }
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                    .disabled(saving)
+                Button("保存") { Task { await save() } }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!canSave)
+            }
+        }
+        .padding(20)
+        .frame(width: 460)
+        .interactiveDismissDisabled(saving)
+    }
+
+    private func save() async {
+        guard canSave else { return }
+        saving = true
+        defer { saving = false }
+        errorMessage = nil
+        do {
+            try await onSave(
+                originalTitle == book.original_title ? nil : originalTitle,
+                chineseTitle == book.chinese_title ? nil : (chineseTitle ?? "")
+            )
+            dismiss()
+        } catch {
+            errorMessage = ConnectionError.userMessage(for: error)
+        }
     }
 }
 

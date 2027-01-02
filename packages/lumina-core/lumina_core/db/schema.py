@@ -5,12 +5,16 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-from lumina_core.db.connection import attach_db_lock
+from lumina_core.db.connection import attach_db_lock, db_transaction
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS books (
   id            TEXT PRIMARY KEY,
   title         TEXT NOT NULL,
+  original_title TEXT,
+  chinese_title TEXT,
+  chinese_title_source TEXT,
+  chinese_title_url TEXT,
   author        TEXT,
   format        TEXT NOT NULL,
   file_path     TEXT NOT NULL,
@@ -260,6 +264,10 @@ _NEWS_ARTICLE_COLUMNS = (
 # not alter an existing table, so every SCHEMA_SQL books column that older DBs
 # may lack must appear here — including sort keys like current_segment_index.
 _BOOK_COLUMNS = (
+    ("original_title", "TEXT"),
+    ("chinese_title", "TEXT"),
+    ("chinese_title_source", "TEXT"),
+    ("chinese_title_url", "TEXT"),
     # Core columns some ultra-legacy DBs lack (notes-era fixtures omit these).
     ("segment_count", "INTEGER DEFAULT 0"),
     ("status", "TEXT DEFAULT 'unread'"),
@@ -356,14 +364,32 @@ def _migrate_books(conn: sqlite3.Connection) -> None:
     if not info:
         return
     existing = {row[1] for row in info}
-    added_progress = False
-    for name, col_type in _BOOK_COLUMNS:
-        if name not in existing:
+    missing = {name: col_type for name, col_type in _BOOK_COLUMNS if name not in existing}
+    if not missing:
+        return
+    with db_transaction(conn):
+        conn.execute("BEGIN IMMEDIATE")
+        for name, col_type in missing.items():
             conn.execute(f"ALTER TABLE books ADD COLUMN {name} {col_type}")
-            if name in ("summary_ready_count", "summary_total_count"):
-                added_progress = True
-    if added_progress:
-        _backfill_summary_progress(conn)
+        if {"summary_ready_count", "summary_total_count"} & missing.keys():
+            _backfill_summary_progress(conn)
+        if "original_title" in missing:
+            conn.execute("""
+                WITH valid_metadata AS (
+                    SELECT id, CASE WHEN json_valid(metadata_json) THEN metadata_json ELSE '{}' END AS meta
+                    FROM books
+                )
+                UPDATE books
+                SET original_title = CASE
+                    WHEN json_extract(meta, '$.title_user_set') THEN
+                        CASE WHEN json_type(meta, '$.title') = 'text'
+                             THEN NULLIF(trim(json_extract(meta, '$.title')), '') END
+                    ELSE title
+                END
+                FROM valid_metadata
+                WHERE books.id = valid_metadata.id
+                  AND (books.status <> 'processing' OR books.segment_count > 0)
+            """)
     # Never flip status=processing → unread here. That left 0-segment books
     # outside 分段中 / 未摘要 / 导入失败. Orphans are repaired in
     # BookRepo.repair_stale_imports.

@@ -145,6 +145,7 @@ struct SegmentReadingBlock: View, Equatable {
     var illustrationURL: ((String) -> URL)? = nil
     /// Find-in-page focus feed: SwiftUI Text instead of NSTextView (no sync ensureLayout).
     var usesLightweightOriginalText: Bool = false
+    var readingViewport: ReadingViewport?
 
     @State private var lockedViewportHeight: CGFloat?
     @State private var measuredContentHeight: CGFloat = LuminaTheme.segmentContentMinHeight
@@ -167,6 +168,13 @@ struct SegmentReadingBlock: View, Equatable {
             }
             .padding(LuminaTheme.summaryPadding)
             .readingColumn()
+            .background {
+                if let readingViewport {
+                    ReadingViewportMarker(index: segment.idx, viewport: readingViewport)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
             .background(
                 isHighlighted
                     ? paper.card.opacity(0.35)
@@ -258,6 +266,13 @@ struct SegmentReadingBlock: View, Equatable {
                 sourceBodyContent(showHeader: false)
                     .padding(LuminaTheme.summaryPadding)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .background {
+                        if let readingViewport {
+                            ReadingViewportMarker(index: segment.idx, viewport: readingViewport, insideSource: true)
+                                .allowsHitTesting(false)
+                                .accessibilityHidden(true)
+                        }
+                    }
             }
             .frame(height: viewportHeight)
 

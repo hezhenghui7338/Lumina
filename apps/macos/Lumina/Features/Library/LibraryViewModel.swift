@@ -213,7 +213,11 @@ final class LibraryViewModel: ObservableObject {
         var result = showsTrash ? trashBooks : books.filter { !$0.isTrashed && query.matches($0) }
         let trimmedTitle = titleQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedTitle.isEmpty {
-            result = result.filter { $0.title.localizedCaseInsensitiveContains(trimmedTitle) }
+            result = result.filter { book in
+                [book.title, book.original_title, book.chinese_title].contains {
+                    $0?.localizedCaseInsensitiveContains(trimmedTitle) == true
+                }
+            }
         }
         if showsTrash {
             return result.sorted { ($0.trashed_at ?? "") > ($1.trashed_at ?? "") }
@@ -304,12 +308,16 @@ final class LibraryViewModel: ObservableObject {
         let overview = try? await core.fetchSummarizeOverview()
         guard revision == refreshRevision, !Task.isCancelled else { return }
         summarizeOverview = overview
+        let previousTitles = Dictionary(uniqueKeysWithValues: books.map { ($0.id, $0.fullTitles) })
         books = preserveOrder && !books.isEmpty
             ? Self.mergePreservingOrder(existing: books, fetched: fetched)
             : fetched
         books = Self.overlayLocalProgress(books) { ReadingProgressStore.shared.position(for: $0) }
         clampPageIndexIfNeeded()
         syncIngestSubscriptions(using: core)
+        if fetched.contains(where: { previousTitles[$0.id] != $0.fullTitles }) {
+            NotificationCenter.default.post(name: .luminaBookTitlesChanged, object: nil)
+        }
         if showsTrash { await loadTrash(using: core) }
     }
 
@@ -477,21 +485,21 @@ final class LibraryViewModel: ObservableObject {
             base = books.sorted { ($0.created_at ?? "") > ($1.created_at ?? "") }
         case .title:
             base = books.sorted {
-                $0.title.localizedStandardCompare($1.title) == .orderedAscending
+                $0.primaryTitle.localizedStandardCompare($1.primaryTitle) == .orderedAscending
             }
         case .segments:
             base = books.sorted { lhs, rhs in
                 let left = lhs.segment_count ?? 0
                 let right = rhs.segment_count ?? 0
                 if left != right { return left > right }
-                return lhs.title.localizedStandardCompare(rhs.title) == .orderedAscending
+                return lhs.primaryTitle.localizedStandardCompare(rhs.primaryTitle) == .orderedAscending
             }
         case .progress:
             base = books.sorted { lhs, rhs in
                 let left = lhs.sortReadingProgress
                 let right = rhs.sortReadingProgress
                 if left != right { return left > right }
-                return lhs.title.localizedStandardCompare(rhs.title) == .orderedAscending
+                return lhs.primaryTitle.localizedStandardCompare(rhs.primaryTitle) == .orderedAscending
             }
         case .favorite:
             base = books.sorted { lhs, rhs in
@@ -510,7 +518,7 @@ final class LibraryViewModel: ObservableObject {
         case .rating:
             base = books.sorted { lhs, rhs in
                 if lhs.sortRating != rhs.sortRating { return lhs.sortRating > rhs.sortRating }
-                return lhs.title.localizedStandardCompare(rhs.title) == .orderedAscending
+                return lhs.primaryTitle.localizedStandardCompare(rhs.primaryTitle) == .orderedAscending
             }
         }
         return resolved == sort.defaultOrder ? base : Array(base.reversed())
@@ -615,10 +623,20 @@ final class LibraryViewModel: ObservableObject {
         replace(updated)
     }
 
-    func renameBook(_ book: BookSummary, title: String, using core: CoreClient) async throws {
-        guard let prepared = BookDisplayTitle.normalized(title) else { return }
-        let updated = try await core.updateBook(id: book.id, title: prepared)
+    func updateBookTitles(
+        _ book: BookSummary, originalTitle: String?, chineseTitle: String?, using core: CoreClient
+    ) async throws {
+        let updated = try await core.updateBook(id: book.id, originalTitle: originalTitle, chineseTitle: chineseTitle)
+        if book.isTrashed {
+            trashRevision += 1
+            trashLoading = false
+        } else {
+            refreshRevision += 1
+        }
         replace(updated)
+        applyLocalProgress { ReadingProgressStore.shared.position(for: $0) }
+        clampPageIndexIfNeeded()
+        NotificationCenter.default.post(name: .luminaBookTitlesChanged, object: nil)
     }
 
     func deleteBook(id: String, using core: CoreClient) async throws {
@@ -742,6 +760,16 @@ final class LibraryViewModel: ObservableObject {
             }
         }
     }
+
+    var pendingTitleCount: Int {
+        books.filter { $0.title_translation_status == "pending" }.count
+    }
+
+    var failedTitleCount: Int {
+        books.filter { $0.title_translation_status == "failed" }.count
+    }
+
+    var needsLibraryPolling: Bool { needsSummarizePolling || pendingTitleCount > 0 }
 
     var hasProcessingBooks: Bool {
         books.contains(where: \.isProcessing)

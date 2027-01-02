@@ -568,6 +568,25 @@ final class LibraryViewModelMergeTests: XCTestCase {
         XCTAssertEqual(viewModel.displayedBooks.map(\.id), ["b"])
     }
 
+    func testTitleQueryMatchesChineseAndOriginalTitles() {
+        let viewModel = LibraryViewModel()
+        let bilingual = BookSummary(
+            id: "bilingual",
+            title: "Pride and Prejudice",
+            status: "unread",
+            segment_count: 1,
+            original_title: "Pride and Prejudice",
+            chinese_title: "傲慢与偏见"
+        )
+        viewModel.books = [bilingual, book(id: "other", title: "史记")]
+
+        for query in ["pReJuDiCe", "傲慢"] {
+            viewModel.titleQuery = query
+            XCTAssertEqual(viewModel.displayedBooks.map(\.id), [bilingual.id])
+        }
+        XCTAssertEqual(bilingual.fullTitles, "傲慢与偏见\nPride and Prejudice")
+    }
+
     func testFromLegacyCollectionRestoresUnreadReadingAndCategory() {
         XCTAssertEqual(LibraryFacetQuery.fromLegacyCollection("unread").reading, .unread)
         XCTAssertEqual(LibraryFacetQuery.fromLegacyCollection("reading").reading, .reading)

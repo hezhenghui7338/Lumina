@@ -14,6 +14,13 @@ enum ReaderContentMode: String, CaseIterable {
 
 enum ReaderPreferences {
     private static var defaults: UserDefaults { .standard }
+    private static let resumeBookKey = "lumina.reader.resumeBookID"
+
+    static var resumeBookID: String? { defaults.string(forKey: resumeBookKey) }
+
+    static func confirmReading(bookID: String) {
+        defaults.set(bookID, forKey: resumeBookKey)
+    }
 
     private static func storageKey(for bookId: String) -> String {
         "lumina.reader.contentMode.\(bookId)"
@@ -66,6 +73,72 @@ enum ReaderPreferences {
     static func clearCachedProgress(for bookId: String) {
         defaults.removeObject(forKey: progressKey(for: bookId))
     }
+}
+
+enum ReadingContinuity {
+    static func resumeBook(in books: [BookSummary], preferredID: String?) -> BookSummary? {
+        let candidates = books.filter {
+            !$0.isTrashed && !$0.isSegmenting && !$0.isIngestFailed && $0.readingProgressBucket == .reading
+        }
+        if let preferred = candidates.first(where: { $0.id == preferredID }) { return preferred }
+        let formatter = ISO8601DateFormatter()
+        let fractionalFormatter = ISO8601DateFormatter()
+        fractionalFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return candidates.map { book in
+            let raw = book.last_opened_at ?? ""
+            let date = formatter.date(from: raw) ?? fractionalFormatter.date(from: raw) ?? .distantPast
+            return (book, date)
+        }.max { lhs, rhs in
+            if lhs.1 == rhs.1 { return lhs.0.id < rhs.0.id }
+            return lhs.1 < rhs.1
+        }?.0
+    }
+
+    static func resumeLabel(for book: BookSummary) -> String {
+        if book.current_segment_index == BookReadingItem.introIndex { return "AI 导读" }
+        return "第 \(book.readingCurrent) 段"
+    }
+
+    static func clampedOffset(_ offset: CGFloat, rowHeight: CGFloat) -> CGFloat {
+        min(max(offset, 0), max(rowHeight - 1, 0))
+    }
+}
+
+struct ReadingPlace: Equatable {
+    let bookID: String
+    let index: Int
+    let segmentID: String?
+    let offset: CGFloat
+    let mode: ReaderContentMode
+    let sourceExpanded: Bool
+    let summaryExpanded: Bool
+    var sourceOffset: CGFloat? = nil
+
+    func targetIndex(in segments: [SegmentRow]) -> Int? {
+        if index == BookReadingItem.introIndex { return segments.isEmpty ? nil : index }
+        guard let segmentID else { return nil }
+        return segments.first(where: { $0.id == segmentID })?.idx
+    }
+}
+
+struct ReadingExcursion {
+    private(set) var origin: ReadingPlace?
+
+    mutating func begin(at place: ReadingPlace) {
+        if origin == nil { origin = place }
+    }
+
+    @discardableResult
+    mutating func finish() -> ReadingPlace? {
+        defer { origin = nil }
+        return origin
+    }
+}
+
+struct ReaderLookupRequest: Equatable {
+    let id = UUID()
+    let bookID: String
+    let index: Int?
 }
 
 struct ReadingPosition: Equatable {
@@ -124,16 +197,18 @@ final class ReadingProgressStore: ObservableObject {
 
     /// Record the segment currently being read. Local write is immediate;
     /// the sidecar PATCH is coalesced per book.
-    func record(bookId: String, index: Int, total: Int) {
+    func record(bookId: String, index: Int, total: Int, forceSync: Bool = false) {
         guard !bookId.isEmpty, total > 0 else { return }
         let idx = min(max(index, BookReadingItem.introIndex), total - 1)
         let next = ReadingPosition(index: idx, total: total)
-        guard positions[bookId] != next else { return }
+        if positions[bookId] != next {
+            ReaderPreferences.setCachedProgress(index: idx, segmentCount: total, for: bookId)
+            positions[bookId] = next
+        } else if !forceSync {
+            return
+        }
 
-        ReaderPreferences.setCachedProgress(index: idx, segmentCount: total, for: bookId)
-        positions[bookId] = next
-
-        guard synced[bookId] != idx else {
+        guard forceSync || synced[bookId] != idx else {
             pending.removeValue(forKey: bookId)
             return
         }
